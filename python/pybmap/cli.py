@@ -6,8 +6,17 @@ import sys
 
 import pybmap
 from pybmap.constants import SPATIAL_NAMES, SIDETONE_NAMES, VOICE_LANGUAGES
-from pybmap.errors import BmapError, BmapConnectionError
+from pybmap.errors import (
+    BmapError, BmapConnectionError, BmapInvalidArgError, BmapBusyError,
+    BmapAuthError, BmapDeviceError, BmapTimeoutError,
+)
 from pybmap.protocol import fmt_response
+
+# Failures that mean the link or the device misbehaved, as opposed to a name
+# that did not resolve. BmapDesyncError is a BmapConnectionError.
+_LINK_OR_DEVICE_ERRORS = (
+    BmapConnectionError, BmapAuthError, BmapDeviceError, BmapTimeoutError,
+)
 
 # ── ANSI Colors ──────────────────────────────────────────────────────────────
 
@@ -63,6 +72,13 @@ def cmd_status(dev):
     row("Model", dev.device_info.get("name", "Unknown"), C_MAGENTA)
     batt_color = C_GREEN if s.battery > 30 else C_YELLOW if s.battery > 10 else C_RED
     row("Battery", "%d%%" % s.battery, batt_color)
+    component_names = dev.battery_components
+    readings = {reading.component_id: reading.level for reading in s.battery_readings}
+    for component_id, label in component_names.items():
+        if component_id in readings:
+            level = readings[component_id]
+            color = C_GREEN if level > 30 else C_YELLOW if level > 10 else C_RED
+            row(label, "%d%%" % level, color)
     if s.mode:
         row("Mode", s.mode, C_CYAN)
 
@@ -88,9 +104,12 @@ def cmd_status(dev):
     row("Sidetone", s.sidetone)
     row("Multipoint", "on" if s.multipoint else "off",
         C_GREEN if s.multipoint else C_DIM)
-    row("AutoPause", "on" if s.auto_pause else "off",
-        C_GREEN if s.auto_pause else C_DIM)
-    row("Prompts", "%s (%s)" % ("on" if s.prompts_enabled else "off", s.prompts_language))
+    supported_only = getattr(dev, "status_supported_only", False)
+    if not supported_only or dev.has_feature("auto_pause"):
+        row("AutoPause", "on" if s.auto_pause else "off",
+            C_GREEN if s.auto_pause else C_DIM)
+    if not supported_only or dev.has_feature("voice_prompts"):
+        row("Prompts", "%s (%s)" % ("on" if s.prompts_enabled else "off", s.prompts_language))
 
 
 def cmd_profiles(dev):
@@ -153,15 +172,20 @@ def cmd_profile_set(dev, args):
         settings["wind_block"] = bool_map.get(opts["wind"].lower(), 0)
     if "anc" in opts:
         settings["anc_toggle"] = bool_map.get(opts["anc"].lower(), 1)
-    if "name" in opts:
-        settings["name"] = opts["name"]
+    new_name = opts.get("name")
 
-    try:
-        dev.update_profile(lookup_name, **settings)
+    # Decide update vs create up front. Catching update_profile's errors and
+    # falling through to create turned "profile set Aware" into a duplicate
+    # of the preset, and a dropped link into a stray new profile.
+    wanted = lookup_name.lower()
+    if any(p.name.lower() == wanted for p in dev.profiles()):
+        dev.update_profile(lookup_name, rename=new_name, **settings)
         print("Updated: %s" % lookup_name)
-    except BmapError:
-        slot = dev.create_profile(lookup_name, **settings)
-        print("Created (slot %d): %s" % (slot, lookup_name))
+    else:
+        # create_profile refuses preset names.
+        name = new_name or lookup_name
+        slot = dev.create_profile(name, **settings)
+        print("Created (slot %d): %s" % (slot, name))
 
 
 def cmd_buttons(dev, args):
@@ -220,8 +244,8 @@ def cmd_dump(dev):
     for resp in responses:
         print(fmt_response(resp))
         if resp.fblock == 31 and resp.func == 6 and resp.op == pybmap.constants.OP_STATUS:
-            from pybmap.devices.parsers import parse_mode_config_48
-            config = parse_mode_config_48(resp.payload)
+            parser = dev._feature("mode_config").get("parser")
+            config = parser(resp.payload) if parser else None
             if config:
                 for field in config._fields:
                     if field != "raw":
@@ -323,7 +347,10 @@ def main():
         dev = pybmap.connect(mac=mac, device_type=device_type)
     except BmapError as e:
         print("%sConnection failed:%s %s" % (C_RED, C_RESET, e), file=sys.stderr)
-        print("%sIs Bluetooth on? Are the headphones paired and connected?%s" % (C_DIM, C_RESET), file=sys.stderr)
+        # A setup mistake or a busy headset is not a Bluetooth problem;
+        # skip the pairing hint.
+        if not isinstance(e, (BmapInvalidArgError, BmapBusyError)):
+            print("%sIs Bluetooth on? Are the headphones paired and connected?%s" % (C_DIM, C_RESET), file=sys.stderr)
         sys.exit(1)
 
     preset_names = set(dev.preset_modes.keys())
@@ -383,13 +410,17 @@ def main():
             val = _parse_bool_arg(sys.argv[2:], "anc")
             if val is not None:
                 dev.set_anc(val)
-            settings = dev._get("audio_settings")
-            print("on" if settings.anc_toggle else "off")
+            if (not dev.has_feature("audio_settings") and
+                    not getattr(dev._device, "SUPPORTS_ANC_TOGGLE", True)):
+                print("unsupported")
+            else:
+                settings = dev.audio_settings()
+                print("on" if settings.anc_toggle else "off")
         elif cmd == "wind":
             val = _parse_bool_arg(sys.argv[2:], "wind")
             if val is not None:
                 dev.set_wind(val)
-            settings = dev._get("audio_settings")
+            settings = dev.audio_settings()
             print("on" if settings.wind_block else "off")
         elif cmd == "sidetone":
             if len(sys.argv) > 2:
@@ -456,6 +487,8 @@ def main():
             try:
                 dev.set_mode(sys.argv[1])
                 print("OK: %s" % sys.argv[1])
+            except _LINK_OR_DEVICE_ERRORS:
+                raise  # A dropped or desynced link is not an unknown command.
             except BmapError:
                 print("Unknown command: %s" % cmd, file=sys.stderr)
                 sys.exit(1)

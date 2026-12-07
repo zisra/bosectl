@@ -1,8 +1,8 @@
 [project]
 name = "pybmap"
-version = "0.3.0"
+version = "0.6.0"
 description = "Control Bluetooth audio devices over the BMAP protocol"
-readme = "../README.md"
+readme = "README.md"
 license = "MIT"
 requires-python = ">=3.6"
 authors = [
@@ -14,15 +14,21 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
     "Topic :: Multimedia :: Sound/Audio",
     "Topic :: System :: Hardware",
 ]
-dependencies = []
+# Linux uses only the standard library; macOS talks to IOBluetooth via PyObjC.
+dependencies = [
+    "pyobjc-core; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa; sys_platform == 'darwin'",
+    "pyobjc-framework-IOBluetooth; sys_platform == 'darwin'",
+]
 
 [project.urls]
-Homepage = "https://github.com/abock/bose-headphones"
-Repository = "https://github.com/abock/bose-headphones"
+Homepage = "https://github.com/aaronsb/bosectl"
+Repository = "https://github.com/aaronsb/bosectl"
 
 [project.scripts]
 bosectl = "pybmap.cli:main"

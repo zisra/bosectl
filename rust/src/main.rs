@@ -27,7 +27,9 @@ fn main() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("Connection failed: {}", e);
-            eprintln!("Is Bluetooth on? Are the headphones paired and connected?");
+            if let Some(hint) = connection_hint(&e) {
+                eprintln!("{}", hint);
+            }
             process::exit(1);
         }
     };
@@ -137,9 +139,13 @@ fn main() {
                     return err_exit(&e);
                 }
             }
-            dev.audio_settings().map(|(_, _, _, _, anc)| {
-                println!("{}", if anc != 0 { "on" } else { "off" });
-            })
+            if dev.config().audio_settings.is_none() && !dev.config().supports_anc_toggle {
+                Ok(println!("unsupported"))
+            } else {
+                dev.audio_settings().map(|(_, _, _, _, anc)| {
+                    println!("{}", if anc != 0 { "on" } else { "off" });
+                })
+            }
         }
         "wind" => {
             if args.len() > 2 {
@@ -236,10 +242,12 @@ fn main() {
             // Try as custom profile name
             match dev.set_mode(&cmd, false) {
                 Ok(_) => Ok(println!("OK: {}", cmd)),
-                Err(_) => {
+                Err(e) if is_unknown_mode(&e) => {
                     eprintln!("Unknown command: {}", cmd);
                     process::exit(1);
                 }
+                // A dropped or desynced link is not an unknown command.
+                Err(e) => Err(e),
             }
         }
     };
@@ -247,6 +255,21 @@ fn main() {
     if let Err(e) = result {
         eprintln!("Error: {}", e);
         process::exit(1);
+    }
+}
+
+/// Whether a failed mode switch means "no such mode" rather than a link or
+/// device failure that the user needs to see.
+fn is_unknown_mode(e: &BmapError) -> bool {
+    matches!(e, BmapError::InvalidArg(_) | BmapError::Unsupported(_))
+}
+
+/// Follow-up hint for a failed connect; setup mistakes and a busy headset
+/// are not Bluetooth problems.
+fn connection_hint(e: &BmapError) -> Option<&'static str> {
+    match e {
+        BmapError::InvalidArg(_) | BmapError::Busy(_) => None,
+        _ => Some("Is Bluetooth on? Are the headphones paired and connected?"),
     }
 }
 
@@ -262,6 +285,15 @@ fn cmd_status(dev: &bmap::BmapConnection<impl bmap::Transport>) -> Result<(), Bm
 
     println!("  Model        {}", dev.config().info.name);
     println!("  Battery      {}%", s.battery);
+    for (component_id, label) in dev.config().battery_components {
+        if let Some(reading) = s
+            .battery_readings
+            .iter()
+            .find(|reading| reading.component_id == *component_id)
+        {
+            println!("  {:12} {}%", label, reading.level);
+        }
+    }
     if !s.mode.is_empty() {
         println!("  Mode         {}", s.mode);
     }
@@ -280,8 +312,13 @@ fn cmd_status(dev: &bmap::BmapConnection<impl bmap::Transport>) -> Result<(), Bm
     println!("  FW           {}", s.firmware);
     println!("  Sidetone     {}", s.sidetone);
     println!("  Multipoint   {}", if s.multipoint { "on" } else { "off" });
-    println!("  AutoPause    {}", if s.auto_pause { "on" } else { "off" });
-    println!("  Prompts      {} ({})", if s.prompts_enabled { "on" } else { "off" }, s.prompts_language);
+    let supported_only = dev.config().status_supported_only;
+    if !supported_only || dev.config().auto_pause.is_some() {
+        println!("  AutoPause    {}", if s.auto_pause { "on" } else { "off" });
+    }
+    if !supported_only || dev.config().voice_prompts.is_some() {
+        println!("  Prompts      {} ({})", if s.prompts_enabled { "on" } else { "off" }, s.prompts_language);
+    }
     Ok(())
 }
 
@@ -322,5 +359,33 @@ fn usage() {
     println!();
     println!("Environment:");
     println!("  BMAP_MAC=XX:XX:XX:XX:XX:XX   Device MAC (auto-detected if unset)");
-    println!("  BMAP_DEVICE=qc_ultra2         Device type (default: qc_ultra2)");
+    println!("  BMAP_DEVICE=qc_ultra2|qc_ultra2_earbuds|qc_prince|qc35|qc_earbuds|qc45|ultra_open");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_mode_falls_back_only_for_lookup_errors() {
+        assert!(is_unknown_mode(&BmapError::InvalidArg("Unknown mode: x".into())));
+        assert!(is_unknown_mode(&BmapError::Unsupported("no modes".into())));
+        assert!(!is_unknown_mode(&BmapError::Desync("[0.5] vs [31.3]".into())));
+        assert!(!is_unknown_mode(&BmapError::Device { message: "x".into(), code: 0 }));
+        assert!(!is_unknown_mode(&BmapError::Connection("gone".into())));
+    }
+
+    #[test]
+    fn missing_device_type_skips_bluetooth_hint() {
+        let err = connect(Some("00:11:22:33:44:55"), None).err().unwrap();
+        assert!(matches!(err, BmapError::InvalidArg(_)));
+        assert_eq!(connection_hint(&err), None);
+        assert!(connection_hint(&BmapError::NotFound("none".into())).is_some());
+    }
+
+    #[test]
+    fn busy_connect_skips_bluetooth_hint() {
+        assert_eq!(connection_hint(&BmapError::Busy("Headphones busy".into())), None);
+        assert!(connection_hint(&BmapError::Connection("No BMAP channel found".into())).is_some());
+    }
 }

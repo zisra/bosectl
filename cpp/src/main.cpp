@@ -1,6 +1,7 @@
 // bmapctl — Minimal CLI for controlling BMAP devices (C++ version).
 
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <string>
 
@@ -30,7 +31,8 @@ static void usage() {
               << "  off                 Power off\n\n"
               << "Environment:\n"
               << "  BMAP_MAC=XX:XX:XX:XX:XX:XX   Device MAC\n"
-              << "  BMAP_DEVICE=qc_ultra2         Device type\n";
+              << "  BMAP_DEVICE=qc_ultra2|qc_ultra2_earbuds|qc_prince|qc35|"
+                 "qc_earbuds|qc45|ultra_open\n";
 }
 
 static bool is_on(const std::string& s) {
@@ -52,8 +54,8 @@ int main(int argc, char** argv) {
     try {
         devptr = connect(mac_str, dev_str);
     } catch (const std::exception& e) {
-        std::cerr << "Connection failed: " << e.what() << "\n"
-                  << "Is Bluetooth on? Are the headphones paired and connected?\n";
+        std::cerr << "Connection failed: " << e.what() << "\n";
+        if (auto hint = connection_hint(e)) std::cerr << hint << "\n";
         return 1;
     }
     auto& dev = *devptr;
@@ -63,6 +65,16 @@ int main(int argc, char** argv) {
             auto s = dev.status();
             std::cout << "  Model        " << dev.config().info.name << "\n";
             std::cout << "  Battery      " << (int)s.battery << "%\n";
+            for (const auto& [id, label] : dev.config().battery_components) {
+                for (const auto& reading : s.battery_readings) {
+                    if (id == reading.component_id) {
+                        std::cout << "  " << std::left << std::setw(12) << label
+                                  << std::right << (int)reading.level << "%\n";
+                        break;
+                    }
+                }
+            }
+            const bool supported_only = dev.config().status_supported_only;
             if (!s.mode.empty())
                 std::cout << "  Mode         " << s.mode << "\n";
             if (dev.has_feature("anr")) {
@@ -86,10 +98,14 @@ int main(int argc, char** argv) {
             std::cout << "  Name         " << s.name << "\n"
                       << "  FW           " << s.firmware << "\n"
                       << "  Sidetone     " << s.sidetone << "\n"
-                      << "  Multipoint   " << (s.multipoint ? "on" : "off") << "\n"
-                      << "  AutoPause    " << (s.auto_pause ? "on" : "off") << "\n"
-                      << "  Prompts      " << (s.prompts_enabled ? "on" : "off")
-                      << " (" << s.prompts_language << ")\n";
+                      << "  Multipoint   " << (s.multipoint ? "on" : "off") << "\n";
+            if (!supported_only || dev.config().auto_pause) {
+                std::cout << "  AutoPause    " << (s.auto_pause ? "on" : "off") << "\n";
+            }
+            if (!supported_only || dev.config().voice_prompts) {
+                std::cout << "  Prompts      " << (s.prompts_enabled ? "on" : "off")
+                          << " (" << s.prompts_language << ")\n";
+            }
 
         } else if (cmd == "battery") {
             std::cout << (int)dev.battery() << "\n";
@@ -118,8 +134,12 @@ int main(int argc, char** argv) {
                 std::string v = argv[2];
                 dev.set_anc(v == "on" || v == "1" || v == "true");
             }
-            auto s = dev.audio_settings();
-            std::cout << (s[4] ? "on" : "off") << "\n";
+            if (!dev.config().audio_settings && !dev.config().supports_anc_toggle) {
+                std::cout << "unsupported\n";
+            } else {
+                auto s = dev.audio_settings();
+                std::cout << (s[4] ? "on" : "off") << "\n";
+            }
         } else if (cmd == "wind") {
             if (argc > 2) {
                 std::string v = argv[2];
@@ -232,7 +252,12 @@ int main(int argc, char** argv) {
             try {
                 dev.set_mode(cmd);
                 std::cout << "OK: " << cmd << "\n";
-            } catch (...) {
+            } catch (const std::invalid_argument&) {
+                // No such mode. Link, device and desync errors fall through
+                // to the handler below and are reported as errors.
+                std::cerr << "Unknown command: " << cmd << "\n";
+                return 1;
+            } catch (const bmap::unsupported_error&) {
                 std::cerr << "Unknown command: " << cmd << "\n";
                 return 1;
             }

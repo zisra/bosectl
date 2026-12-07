@@ -103,6 +103,18 @@ The drain interface differs slightly by language: Python uses a boolean
 parameter (`send_recv(packet, drain=True)`), while Rust and C++ have a
 separate method (`send_recv_drain(packet)`).
 
+**Platform support:**
+
+| Platform | Python | Rust | C++ |
+|---|---|---|---|
+| Linux | BlueZ `AF_BLUETOOTH` socket | BlueZ socket | BlueZ socket |
+| macOS | IOBluetooth RFCOMM via PyObjC | compiles; connect returns an error pointing at the Python CLI | same as Rust |
+
+`RfcommTransport` in Python is bound at import time to either
+`LinuxRfcommTransport` or `MacOsRfcommTransport` on `sys.platform`; callers
+see one class. Discovery follows the same split (`bluetoothctl` on Linux,
+`IOBluetoothDevice.pairedDevices()` on macOS).
+
 ### Device Config
 
 A data-only description of a specific headphone model. No logic — just addresses,
@@ -114,9 +126,12 @@ graph LR
         INFO[Device Info<br/>name, codename, platform]
         CHAN[RFCOMM Channel<br/>2 or 8]
         INIT[Init Packet<br/>optional]
+        NOTIF[Notifications Payload<br/>optional, SETGET 9.2]
         FEAT[Feature Map<br/>name → addr + parser + builder]
+        RO[Read-only Addresses<br/>writes not yet checked]
         MODES[Preset Modes<br/>name → index]
         SLOTS[Editable Slots<br/>profile indices]
+        CELLS[Battery Metadata<br/>component ID → label<br/>aggregate component ID]
     end
 ```
 
@@ -132,17 +147,24 @@ Each feature entry maps a name to its protocol address and codec functions:
 
 **Device quirks are expressed as config differences, not code branches:**
 
-| Property | QC Ultra 2 | QC35 |
-|----------|-----------|------|
-| RFCOMM channel | 2 | 8 |
-| Init packet | None | GET [0.1] required |
-| Noise control | CNC [1.5] (0-10 slider) | ANR [1.6] (off/high/wind/low) |
-| EQ | 3-band [1.7] | Not supported |
-| Spatial audio | [31.6] ModeConfig | Not supported |
-| Mode profiles | 7 editable slots (4-10) | None |
-| Sidetone | [1.11] | [1.11] |
-| Multipoint | [1.10] | Not supported |
-| Button remap | Shortcut (0x80) | Action (0x10) |
+Multi-component battery devices declare display labels and an aggregate
+component ID in config. For `edith`, IDs 1/2/3 are Right/Left/Case and ID 4
+is the combined earbud level. If ID 4 is absent or reports 0xFF, the lowest
+valid reading from the configured aggregate sources (the buds, IDs 1/2) is
+used instead. Unknown IDs are preserved in the snapshot but only configured
+components are rendered.
+
+| Property | QC Ultra 2 | QuietComfort Headphones (`prince`) | QC35 |
+|----------|-----------|-------------------------------------|------|
+| RFCOMM channel | 2 | 8 | 8 |
+| Init packet | None | None | GET [0.1] required |
+| Noise control | CNC [1.5] / live [31.10] | CNC/wind via [31.6] ModeConfig | ANR [1.6] (off/high/wind/low) |
+| EQ | 3-band [1.7] | 3-band [1.7] | Not supported |
+| Spatial audio | [31.6] ModeConfig | Field observed in [31.6] | Not supported |
+| Mode profiles | 7 editable slots (4-10) | 2 editable slots observed (2-3) | None |
+| Sidetone | [1.11] | Not verified | [1.11] |
+| Multipoint | [1.10] | Not verified | Not supported |
+| Button remap | Shortcut (0x80) | Not verified | Action (0x10) |
 
 ### BmapConnection
 
@@ -173,8 +195,13 @@ sequenceDiagram
 
 **Read pattern** (GET):
 ```
-battery()  →  _get("battery")  →  lookup addr  →  send GET  →  parse response  →  apply parser
+battery_status()  →  one GET  →  aggregate level + component ID/level pairs
+battery() / status()  →  reuse the parsed battery status
 ```
+
+`BatteryStatus` keeps the aggregate and all component readings from that one
+response. `DeviceStatus.battery_readings` carries the same snapshot to CLIs,
+which render known components in config order rather than packet order.
 
 **Write pattern** (SETGET):
 ```
@@ -195,6 +222,7 @@ feature map, not inherited.
 **Parsers** decode response payloads:
 ```
 parse_battery([0x50, 0xff, 0xff, 0x00])  →  80
+parse_battery_readings([0x3c,0xff,0xff,0x01, ...])  →  [(component=1, level=60), ...]
 parse_cnc([0x0b, 0x07, 0x03])            →  (current=7, max=10)
 parse_anr([0x01, 0x0b])                  →  "high"
 parse_buttons([0x10, 0x04, 0x01, 0x07])  →  ButtonMapping{Action, single_press, VPA}
@@ -206,6 +234,7 @@ build_anr("high")                         →  bytes([0x01])
 build_sidetone(2)                         →  bytes([0x01, 0x02])
 build_buttons(0x10, 4, 2)                 →  bytes([0x10, 0x04, 0x02])
 build_mode_config_40(5, "Custom", cnc_level=8)  →  40-byte payload
+build_mode_config_39(3, "Music", cnc_level=5)   →  39-byte payload
 ```
 
 Builders accept both integer IDs and string names where applicable
@@ -239,12 +268,16 @@ sequenceDiagram
     Lib-->>App: BmapConnection(transport, config)
 ```
 
+A device that only answers SETGET writes once notifications are on (the Noise Cancelling Headphones 700) carries a notifications payload in its config. The channel probe sends it as SETGET [9.2] on the channel it returns, right after any init packet.
+
 **Discovery** uses `bluetoothctl` to enumerate paired devices, filtering by:
 1. Device class contains `audio-headset` or `audio-headphones`
 2. SDP records contain BMAP UUID `00000000-deca-fade-deca-deafdecacaff`
 3. Modalias product ID maps to a known device type
 
 Connected devices are preferred over paired-but-disconnected.
+When a caller supplies a MAC explicitly, it must also supply the device config
+key; the type can only be detected while discovering the MAC.
 
 ## Error Handling
 
@@ -301,10 +334,10 @@ Bose's firmware manifest at `downloads.bose.com/lookup.xml`.
 
 ```mermaid
 graph TD
-    CAT[Device Catalog<br/>14 known BMAP devices] --> SUP[Supported<br/>config ≠ None]
+    CAT[Device Catalog<br/>known BMAP devices] --> SUP[Supported<br/>config ≠ None]
     CAT --> UNSUP[Recognized but Unsupported<br/>config = None]
     SUP --> DISC[Discovery<br/>PID → config lookup]
-    SUP --> CFG[Device Configs<br/>qc_ultra2, qc35]
+    SUP --> CFG[Device Configs<br/>qc_ultra2, qc_ultra2_earbuds, qc_prince, qc35]
     DISC --> CONN[connect&#40;&#41;]
     CFG --> CONN
 
@@ -330,8 +363,10 @@ Each catalog entry carries:
 
 ```
 lookup_device(0x4082)    → BoseDevice{wolverine, "QuietComfort Ultra Headphones (2nd Gen)", config="qc_ultra2"}
+lookup_device(0x4062)    → BoseDevice{edith, "QuietComfort Ultra Earbuds (2nd Gen)", config="qc_ultra2_earbuds"}
+lookup_device(0x4075)    → BoseDevice{prince, "QuietComfort Headphones", config="qc_prince"}
 is_supported(0x4024)     → False (NCH 700: recognized, no config yet)
-supported_devices()      → [wolfcastle, baywolf, edith, wolverine]
+supported_devices()      → [wolfcastle, baywolf, duran, prince, wolverine, lando, edith, serena]
 known_devices()          → full catalog
 usb_ids(0x4082)          → (0x05A7, 0x4082)
 modalias(0x4082)         → "bluetooth:v05A7p4082d0000"
@@ -354,8 +389,13 @@ a default config since they don't have a tested implementation yet.
 |-----|----------|---------|--------|
 | `0x400C` | wolfcastle | QuietComfort 35 | `qc35` |
 | `0x4020` | baywolf | QuietComfort 35 II | `qc35` |
-| `0x4062` | edith | QuietComfort Ultra Earbuds (2nd Gen) | `qc_ultra2` |
+| `0x4062` | edith | QuietComfort Ultra Earbuds (2nd Gen) | `qc_ultra2_earbuds` |
+| `0x4075` | prince | QuietComfort Headphones | `qc_prince` |
+| `0x402F` | lando | QuietComfort Earbuds | `qc_earbuds` |
+| `0x4039` | duran | QuietComfort 45 | `qc45` (verified on hardware) |
+| `0x4068` | serena | Ultra Open Earbuds | `ultra_open` (partial) |
 | `0x4082` | wolverine | QuietComfort Ultra Headphones (2nd Gen) | `qc_ultra2` |
+| `0x4083` | unconfirmed | QuietComfort Headphones (2nd Gen) | `qc_ultra2` |
 
 ### Known Unsupported (Future Targets)
 
@@ -368,16 +408,17 @@ implemented.
 To add support for a new Bose device:
 
 1. **Add to the catalog** — add its PID, codename, and name with `config=None`
-2. **Discover the RFCOMM channel** — try channels 2 and 8
-3. **Check if an init packet is needed** — send GET [0.1] and see if subsequent commands work
+2. **Discover the RFCOMM channel** — `connect()` tries the config's channel, then probes 2, 8, 9 with a firmware GET (`FALLBACK_CHANNELS`). On Linux, a channel that answers EBUSY (the headset is still closing a previous connection) is retried after 0.5, 1 and 2 s before the probe moves on; ECONNREFUSED gets the same retries on the configured channel only. If the configured channel is still busy after its retries, `connect()` fails at once with a "headphones busy" error instead of probing further; a fallback still busy at the end gets the same error instead of "No BMAP channel found". The retry is Linux-only: macOS IOBluetooth errors carry no errno, so they are never retried. Set `RFCOMM_CHANNEL` to whichever answers on your unit
+3. **Check if an init packet is needed** — send GET [0.1] and see if subsequent commands work. If a SETGET takes effect but never gets a reply, the device may need notifications enabled first: capture the SETGET [9.2] payload the Bose app sends and put it in the config
 4. **Probe features** — GET on known function addresses to see what responds
-5. **Create a device config** with the discovered addresses and parsers
+5. **Create a device config** with the discovered addresses and parsers. List as read-only every address that answers GET but whose write you have not checked on the hardware; bosectl refuses writes to those
 6. **Register in the device registry** — add to `get_device()` / `DEVICES`
 7. **Set config in catalog** — change `None` to the new config key
 
-No changes to `BmapConnection` or the transport layer should be needed.
 Device-specific parsing (e.g. different ModeConfig layouts) is handled by
-assigning a different parser function in the config.
+assigning different parser and builder functions in the config. Some devices
+may still need a shared connection fallback when a newer direct-control
+feature is absent.
 
 ---
 
@@ -395,6 +436,7 @@ pybmap/
 ├── protocol.py          # Packet codec (bmap_packet, parse_response)
 ├── transport.py         # RfcommTransport (AF_BLUETOOTH socket)
 ├── connection.py        # BmapConnection class
+├── cli.py               # bosectl command-line interface
 ├── discovery.py         # find_bmap_device() via bluetoothctl
 ├── constants.py         # Operators, error codes, button/action/language tables
 ├── types.py             # NamedTuples (BmapResponse, ModeConfig, ButtonMapping, etc.)
@@ -403,6 +445,11 @@ pybmap/
     ├── __init__.py      # Device registry (DEVICES dict, get_device())
     ├── parsers.py       # Shared parser/builder functions
     ├── qc_ultra2.py     # QC Ultra 2 config (module-level constants)
+    ├── qc_ultra2_earbuds.py # QC Ultra 2 Earbuds config (shared layout)
+    ├── qc_prince.py     # QuietComfort Headphones / prince config
+    ├── qc45.py          # QC45 config
+    ├── qc_earbuds.py    # QuietComfort Earbuds config
+    ├── ultra_open.py    # Ultra Open Earbuds partial config
     └── qc35.py          # QC35 config (module-level constants)
 ```
 
@@ -413,15 +460,22 @@ This makes feature dispatch a simple dict lookup at runtime.
 **Error handling** uses a typed exception hierarchy:
 ```
 BmapError
-├── BmapConnectionError   — socket/transport failures
+├── BmapConnectionError   — socket/transport failures (.errno when the
+│   │                       socket connect failed)
+│   ├── BmapBusyError     — channel still EBUSY after the connect backoff
+│   └── BmapDesyncError   — no frame in the reply came from the
+│                           requested [fblock.func]
 ├── BmapAuthError         — device returned error code 5
-├── BmapDeviceError       — device returned other error codes
+├── BmapDeviceError       — device returned other error codes, or an
+│                           invalid/empty reply to GET, SETGET or START
+├── BmapInvalidArgError   — caller supplied invalid arguments
 ├── BmapTimeoutError      — no response within timeout
 └── BmapNotFoundError     — no device found during discovery
 ```
 
-**Transport** uses Python's `socket` module with `AF_BLUETOOTH`.
-No abstraction layer — `RfcommTransport` is a concrete class.
+**Transport** uses Python's `socket` module with `AF_BLUETOOTH` on Linux
+and IOBluetooth (PyObjC) on macOS. `RfcommTransport` is an alias for the
+platform class chosen at import time.
 
 **Testing**: `pytest` with real-capture test data. No transport mock in
 parser tests (parsers are pure functions). Connection tests use a
@@ -438,7 +492,7 @@ rust/src/
 ├── connection.rs        # BmapConnection<T: Transport> generic struct
 ├── discovery.rs         # find_bmap_device() via bluetoothctl
 ├── device.rs            # DeviceConfig struct, all parsers/builders
-├── devices.rs           # qc_ultra2() / qc35() factory functions
+├── devices.rs           # qc_ultra2() / qc_ultra2_earbuds() / qc35()
 ├── error.rs             # BmapError enum, BmapResult type alias
 └── main.rs              # CLI binary (bmapctl)
 ```
@@ -471,6 +525,7 @@ use `BmapConnection<MockTransport>` with canned responses.
 
 **Error handling** uses `Result<T, BmapError>` with an enum:
 ```rust
+#[non_exhaustive]
 pub enum BmapError {
     Connection(String),
     Auth(String),
@@ -479,6 +534,8 @@ pub enum BmapError {
     NotFound(String),
     Unsupported(String),
     InvalidArg(String),
+    Desync(String),   // no reply frame came from the requested [fblock.func]
+    Busy(String),     // channel still EBUSY after the connect backoff
 }
 ```
 
@@ -493,7 +550,7 @@ cpp/src/
 ├── transport.cpp        # RfcommTransport (BlueZ sockets)
 ├── connection.h         # BmapConnection class (header-only)
 ├── device.h             # DeviceConfig, all parsers/builders (header-only)
-├── devices.h            # qc_ultra2() / qc35() inline functions
+├── devices.h            # qc_ultra2() / qc_ultra2_earbuds() / qc35()
 ├── discovery.h          # find_bmap_device() declaration
 ├── discovery.cpp        # Discovery implementation
 └── main.cpp             # CLI binary (bmapctl)
@@ -518,13 +575,19 @@ public:
 
 Tests use a `MockTransport` subclass.
 
-**Error handling** uses `std::runtime_error` exceptions. No typed
-hierarchy — auth errors (code 5) are not programmatically distinguishable
-from other device errors without parsing the message string. The `require()` helper
+**Error handling** uses standard exceptions plus typed ones from
+`errors.h`, all derived from `std::runtime_error`: `bmap::device_error`
+(device ERROR reply, with `code()`, or an invalid/empty reply to GET, SETGET
+or START), `bmap::desync_error` (no frame in the reply came from the
+requested `[fblock.func]`), `bmap::unsupported_error` (feature missing on
+this device), `bmap::connect_error` (socket connect failed, with
+`error_number()` = errno) and its subclass `bmap::busy_error` (channel still
+EBUSY after the connect backoff). Bad caller input throws `std::invalid_argument`. Auth errors
+(code 5) are a `device_error` with `code() == 5`. The `require()` helper
 converts `std::nullopt` to an exception for unsupported features:
 ```cpp
 static Addr require(const std::optional<Addr>& opt, const char* name) {
-    if (!opt) throw std::runtime_error(std::string(name) + " not supported");
+    if (!opt) throw unsupported_error(std::string(name) + " not supported on this device");
     return *opt;
 }
 ```

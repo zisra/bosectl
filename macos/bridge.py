@@ -10,6 +10,7 @@ Adding "among" limits which device addresses may be connected to.
 import json
 import select
 import sys
+import time
 
 import pybmap
 from pybmap.devices import get_device
@@ -45,9 +46,13 @@ def read_device(device, *, fields=None, previous=None):
         snapshot[key] = None
         unavailable.append(label)
 
+    if device.has_feature("product_name"):
+        read("name", "Device name", device.name)
+    if device.has_feature("firmware"):
+        read("firmware", "Firmware version", device.firmware)
+
+    # The app shows a control for everything below, so skip what it can't change.
     features = {
-        "product_name": ("name", "Device name", "name"),
-        "firmware": ("firmware", "Firmware version", "firmware"),
         "anr": ("anr", "Noise cancellation", "anr"),
         "sidetone": ("sidetone", "Sidetone", "sidetone"),
         "multipoint": ("multipoint", "Multipoint", "multipoint"),
@@ -55,10 +60,10 @@ def read_device(device, *, fields=None, previous=None):
         "auto_answer": ("autoAnswer", "Auto-answer", "auto_answer"),
     }
     for feature, (key, label, method) in features.items():
-        if device.has_feature(feature):
+        if device.can_write(feature):
             read(key, label, getattr(device, method))
 
-    if device.has_feature("voice_prompts"):
+    if device.can_write("voice_prompts"):
         read("prompts", "Voice prompts", lambda: device.prompts()[0])
     if device.has_feature("current_mode"):
         if fields is None:
@@ -67,19 +72,20 @@ def read_device(device, *, fields=None, previous=None):
                 read("profiles", "Custom modes", lambda: [
                     {"id": p.mode_idx, "name": p.name, "icon": "custom"}
                     for p in device.profiles()
-                    if p.editable and p.configured and p.name and p.mode_idx not in modes
+                    if p.editable and p.configured and p.mode_idx not in modes
+                    and p.name.strip().lower() not in ("", "none")  # A deleted slot.
                 ])
             snapshot["profiles"] = [
                 {"id": idx, "name": name.capitalize(), "icon": name}
                 for idx, name in sorted(modes.items())
             ] + (snapshot.get("profiles") or [])
         read("mode", "Active mode", device.mode_idx)
-    if device.has_feature("audio_settings"):
+    if device.can_write("audio_settings"):
         def read_audio():
             settings = device.audio_settings()
             return settings._asdict() if settings is not None else None
         read("audio", "Audio settings", read_audio)
-    if device.has_feature("eq"):
+    if device.can_write("eq"):
         def read_eq():
             bands = sorted(device.eq(), key=lambda band: band.band_id)
             if [band.band_id for band in bands] != [0, 1, 2]:
@@ -111,7 +117,7 @@ def update_device(device, control, value):
     if control not in controls:
         raise ValueError("Unknown headphone control")
     feature, method = controls[control]
-    if not device.has_feature(feature):
+    if not device.can_write(feature):
         raise ValueError("This control is unavailable on the connected headphones")
     if control == "eq":
         if len(value) != 3 or any(type(v) is not int or not -10 <= v <= 10 for v in value):
@@ -119,6 +125,11 @@ def update_device(device, control, value):
         device.set_eq(*value)
     else:
         getattr(device, method)(value)
+    if control == "mode":
+        # Some models acknowledge the switch before they make it.
+        deadline = time.monotonic() + 1
+        while device.mode_idx() != value and time.monotonic() < deadline:
+            time.sleep(0.1)
 
 
 def apply_and_read(device, control, value, previous):

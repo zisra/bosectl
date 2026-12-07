@@ -2,9 +2,9 @@
 
 .PHONY: help all test lint clean \
         python-setup python-test python-lint python-build python-publish \
-        rust-test rust-build rust-publish \
+        rust-test rust-build rust-publish rust-secret \
         cpp-test cpp-build \
-        integration \
+        integration conformance \
         artifacts release macos-app macos-install macos-test
 
 help: ## Show this help
@@ -62,6 +62,14 @@ rust-build: ## Build Rust library
 rust-publish: rust-test ## Publish to crates.io
 	cd $(RUST_DIR) && cargo publish
 
+# ENV_CRATES holds one line, CARGO_REGISTRY_TOKEN=...; .env* is gitignored.
+ENV_CRATES ?= .env.crates
+rust-secret: ## Push CARGO_REGISTRY_TOKEN from .env.crates (or ENV_CRATES=path) to GitHub Actions secrets
+	@test -f "$(ENV_CRATES)" || { echo "$(ENV_CRATES) not found"; exit 1; }
+	@. "$(abspath $(ENV_CRATES))" && \
+		{ test -n "$$CARGO_REGISTRY_TOKEN" || { echo "CARGO_REGISTRY_TOKEN empty in $(ENV_CRATES)" >&2; exit 1; }; } && \
+		printf '%s' "$$CARGO_REGISTRY_TOKEN" | gh secret set CARGO_REGISTRY_TOKEN
+
 # ── C++ ──────────────────────────────────────────────────────────────────────
 
 CPP_DIR = cpp
@@ -79,6 +87,20 @@ cpp-build: ## Build C++ library
 
 integration: python-setup ## Run integration tests (requires paired BT device)
 	BMAP_INTEGRATION=1 $(PYTEST) $(PYTHON_DIR)/tests/ -v --tb=short --integration
+
+# ── Conformance ──────────────────────────────────────────────────────────────
+
+# One adapter per implementation, judged by conformance/run.py (see
+# conformance/README.md). The runner runs under the system python3 with -I,
+# so it cannot import pybmap from the virtualenv.
+CONFORMANCE_ADAPTERS = \
+	--adapter python="$(PYTHON) -m pybmap.replay" \
+	--adapter rust=$(RUST_DIR)/target/debug/bmap-replay \
+	--adapter cpp=$(CPP_BUILD)/bmap_replay
+
+conformance: python-setup cpp-build ## Judge Python, Rust and C++ against the conformance cases
+	cd $(RUST_DIR) && cargo build --bin bmap-replay
+	python3 -I conformance/run.py --selftest $(CONFORMANCE_ADAPTERS)
 
 # ── Cross-Language ───────────────────────────────────────────────────────────
 
@@ -126,7 +148,7 @@ artifacts: rust-build cpp-build ## Build release binaries with checksums
 
 release: test artifacts ## Run tests, build artifacts, create GitHub release
 	@if [ -z "$(VERSION)" ]; then echo "Usage: make release VERSION=v0.2.0"; exit 1; fi
-	gh release create $(VERSION) \
+	gh release create $(VERSION) --target main \
 		$(DIST)/bmapctl-rust-linux-$(ARCH) \
 		$(DIST)/bmapctl-cpp-linux-$(ARCH) \
 		$(DIST)/SHA256SUMS \

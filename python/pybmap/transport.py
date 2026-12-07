@@ -2,9 +2,9 @@
 
 import sys
 import time
-from .constants import OP_ERROR, OP_PROCESSING, OP_RESULT
-from .errors import BmapConnectionError, BmapTimeoutError
-from .protocol import bmap_packet, find_reply, parse_all_responses
+from .constants import OP_ERROR, OP_PROCESSING, OP_RESULT, OP_START, OP_STATUS
+from .errors import BmapConnectionError, BmapTimeoutError, BmapUnreachableError
+from .protocol import bmap_packet, find_reply
 
 RFCOMM_CHANNEL = 2  # BMAP protocol is always on RFCOMM channel 2
 
@@ -129,7 +129,7 @@ if sys.platform == "darwin":
                 raise BmapConnectionError("Failed to issue openConnection (status %d)" % status)
             self._wait(self.delegate.baseband_event.is_set, 5.0)
             if not self.delegate.baseband_connected:
-                raise BmapConnectionError(
+                raise BmapUnreachableError(
                     "Failed to establish baseband connection (status %d)" % self.delegate.baseband_status
                 )
 
@@ -174,6 +174,14 @@ if sys.platform == "darwin":
             if status != 0:
                 raise BmapConnectionError("Write failed with status %d" % status)
 
+            if drain:
+                complete = (OP_RESULT, OP_ERROR)
+            elif packet[2] & 0x0F == OP_START:
+                # Some firmware only acknowledges an action with PROCESSING.
+                complete = (OP_RESULT, OP_ERROR, OP_PROCESSING)
+            else:
+                complete = (OP_STATUS, OP_RESULT, OP_ERROR)
+
             data = b""
             deadline = time.monotonic() + self.timeout
             while True:
@@ -182,20 +190,14 @@ if sys.platform == "darwin":
                 received = self._wait(lambda: not queue.empty() or closed.is_set(), remaining)
                 while not queue.empty():
                     data += queue.get_nowait()
-                reply = find_reply(data, packet)
-                if reply and not drain:
-                    return bmap_packet(*reply)
-                if reply and reply.op in (OP_RESULT, OP_ERROR):
-                    return data
+                reply = find_reply(data, packet, complete)
+                if reply:
+                    return data if drain else bmap_packet(*reply)
                 if closed.is_set() or not received:
                     break
 
             if drain and data:
                 return data
-            # Some actions (pairing, power off) may only be acknowledged.
-            for resp in parse_all_responses(data):
-                if (resp.fblock, resp.func, resp.op) == (packet[0], packet[1], OP_PROCESSING):
-                    return bmap_packet(*resp)
             if closed.is_set():
                 raise BmapConnectionError("Connection closed by peer")
             raise BmapTimeoutError("No response from device")
@@ -221,6 +223,14 @@ else:
 
         def connect(self):
             """Open the RFCOMM socket to the device."""
+            if not hasattr(socket, "AF_BLUETOOTH"):
+                # Some Python builds (uv, pyenv, python-build-standalone)
+                # are compiled without BlueZ headers and lack the constant.
+                raise BmapConnectionError(
+                    "This Python (%s) was built without Bluetooth socket "
+                    "support. Use a Python built against BlueZ, such as "
+                    "the distribution's python3." % sys.executable
+                )
             try:
                 self._sock = socket.socket(
                     socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM
@@ -230,7 +240,8 @@ else:
             except (OSError, socket.error) as e:
                 self._sock = None
                 raise BmapConnectionError(
-                    "Failed to connect to %s: %s" % (self.mac, e)
+                    "Failed to connect to %s: %s" % (self.mac, e),
+                    errno=getattr(e, "errno", None),
                 ) from e
 
         def close(self):
@@ -242,9 +253,33 @@ else:
                     pass
                 self._sock = None
 
+        # Upper bound on chunks discarded before a send, so a device that
+        # streams notifications cannot stall the request.
+        _MAX_STALE_CHUNKS = 64
+
+        def _discard_pending(self):
+            """Drop bytes already waiting on the socket before a new request.
+
+            Late replies and unsolicited STATUS notifications would otherwise
+            be read as the answer to the next request. Mirrors the queue
+            clear in the macOS transport.
+            """
+            try:
+                self._sock.settimeout(0)
+                for _ in range(self._MAX_STALE_CHUNKS):
+                    if not self._sock.recv(4096):
+                        break  # peer closed; the send will report it
+            except (BlockingIOError, InterruptedError, socket.timeout):
+                pass
+            except OSError:
+                pass  # a dead socket fails the send with a clear error
+            finally:
+                self._sock.settimeout(self.timeout)
+
         def send_recv(self, packet, drain=False):
             if not self._sock:
                 raise BmapConnectionError("Not connected")
+            self._discard_pending()
             try:
                 self._sock.send(packet)
                 time.sleep(0.2)

@@ -32,7 +32,33 @@ TEST(catalog_lookup_qc_ultra2_earbuds) {
     ASSERT_TRUE(dev != nullptr);
     ASSERT_EQ(std::string(dev->codename), std::string("edith"));
     ASSERT_TRUE(dev->config != nullptr);
+    ASSERT_EQ(std::string(dev->config), std::string("qc_ultra2_earbuds"));
+}
+
+TEST(catalog_lookup_qc_headphones_gen2) {
+    auto* dev = lookup_device(0x4083);
+    ASSERT_TRUE(dev != nullptr);
+    ASSERT_EQ(std::string(dev->name), std::string("QuietComfort Headphones (2nd Gen)"));
+    ASSERT_TRUE(dev->config != nullptr);
     ASSERT_EQ(std::string(dev->config), std::string("qc_ultra2"));
+}
+
+TEST(catalog_lookup_qc_prince) {
+    auto* dev = lookup_device(0x4075);
+    ASSERT_TRUE(dev != nullptr);
+    ASSERT_EQ(std::string(dev->codename), std::string("prince"));
+    ASSERT_TRUE(dev->config != nullptr);
+    ASSERT_EQ(std::string(dev->config), std::string("qc_prince"));
+}
+
+// Discovery picks the device type from this config (issue #48: the NC 700
+// used to fall back to qc_ultra2).
+TEST(catalog_lookup_nc700) {
+    auto* dev = lookup_device(0x4024);
+    ASSERT_TRUE(dev != nullptr);
+    ASSERT_EQ(std::string(dev->codename), std::string("goodyear"));
+    ASSERT_TRUE(dev->config != nullptr);
+    ASSERT_EQ(std::string(dev->config), std::string("nc700"));
 }
 
 TEST(catalog_lookup_unknown) {
@@ -41,14 +67,20 @@ TEST(catalog_lookup_unknown) {
 
 TEST(catalog_is_supported) {
     ASSERT_TRUE(is_supported(0x4082));
+    ASSERT_TRUE(is_supported(0x4083));  // QC Headphones (2nd Gen)
+    ASSERT_TRUE(is_supported(0x4075));
+    ASSERT_TRUE(is_supported(0x402F));  // lando
+    ASSERT_TRUE(is_supported(0x4039));  // duran
+    ASSERT_TRUE(is_supported(0x4068));  // serena
     ASSERT_TRUE(is_supported(0x4020));
-    ASSERT_FALSE(is_supported(0x4024));  // NCH 700, no config
+    ASSERT_TRUE(is_supported(0x4024));   // goodyear (NC 700)
+    ASSERT_FALSE(is_supported(0x4066));  // lonestarr, no config
     ASSERT_FALSE(is_supported(0xFFFF));
 }
 
 TEST(catalog_supported_devices) {
     auto devs = supported_devices();
-    ASSERT_TRUE(devs.size() >= 4u);  // wolfcastle, baywolf, edith, wolverine
+    ASSERT_TRUE(devs.size() >= 5u);  // wolfcastle, baywolf, edith, prince, wolverine
     for (auto* d : devs) {
         ASSERT_TRUE(d->config != nullptr);
     }

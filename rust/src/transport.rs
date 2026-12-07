@@ -13,6 +13,9 @@ use crate::error::{BmapError, BmapResult};
 const AF_BLUETOOTH: i32 = 31;
 const BTPROTO_RFCOMM: i32 = 3;
 
+/// Upper bound on chunks discarded before a send.
+const MAX_STALE_CHUNKS: usize = 64;
+
 /// RFCOMM channel for BMAP protocol.
 pub const BMAP_CHANNEL: u8 = 2;
 
@@ -56,17 +59,46 @@ pub struct RfcommTransport {
     fd: OwnedFd,
 }
 
+/// A failed connect together with the OS error code, when there is one.
+///
+/// The channel probe retries EBUSY/ECONNREFUSED, so it needs the errno
+/// rather than just the formatted message.
+#[derive(Debug)]
+pub(crate) struct ConnectError {
+    pub error: BmapError,
+    pub errno: Option<i32>,
+}
+
+impl ConnectError {
+    fn os(context: String) -> Self {
+        let err = io::Error::last_os_error();
+        Self {
+            error: BmapError::Connection(format!("{}: {}", context, err)),
+            errno: err.raw_os_error(),
+        }
+    }
+}
+
+impl From<BmapError> for ConnectError {
+    fn from(error: BmapError) -> Self {
+        Self { error, errno: None }
+    }
+}
+
 impl RfcommTransport {
     /// Connect to a BMAP device by MAC address and channel.
     pub fn connect(mac: &str, channel: u8) -> BmapResult<Self> {
+        Self::try_connect(mac, channel).map_err(|e| e.error)
+    }
+
+    /// Like [`connect`](Self::connect), keeping the errno of a failed connect.
+    pub(crate) fn try_connect(mac: &str, channel: u8) -> Result<Self, ConnectError> {
         let bdaddr = parse_mac(mac)?;
 
         unsafe {
             let fd = libc::socket(AF_BLUETOOTH, libc::SOCK_STREAM, BTPROTO_RFCOMM);
             if fd < 0 {
-                return Err(BmapError::Connection(format!(
-                    "Failed to create socket: {}", io::Error::last_os_error()
-                )));
+                return Err(ConnectError::os("Failed to create socket".into()));
             }
             let owned = OwnedFd::from_raw_fd(fd);
 
@@ -85,9 +117,8 @@ impl RfcommTransport {
                 std::mem::size_of::<SockaddrRc>() as u32,
             );
             if ret < 0 {
-                return Err(BmapError::Connection(format!(
-                    "Failed to connect to {}: {}", mac, io::Error::last_os_error()
-                )));
+                // Read errno before `owned` drops and close() can clobber it.
+                return Err(ConnectError::os(format!("Failed to connect to {}", mac)));
             }
 
             // Set recv timeout
@@ -97,8 +128,29 @@ impl RfcommTransport {
         }
     }
 
+    /// Drop bytes already waiting on the socket before a new request.
+    ///
+    /// Late replies and unsolicited STATUS notifications would otherwise be
+    /// read as the answer to the next request. Non-blocking and bounded, so
+    /// a device that streams notifications cannot stall the request; a dead
+    /// socket is left for the send to report.
+    fn discard_pending(&self) {
+        let fd = self.fd.as_raw_fd();
+        let mut buf = [0u8; 4096];
+        for _ in 0..MAX_STALE_CHUNKS {
+            let n = unsafe {
+                libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(),
+                           libc::MSG_DONTWAIT)
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
     fn send_recv_inner(&self, packet: &[u8], drain: bool) -> BmapResult<Vec<u8>> {
         let fd = self.fd.as_raw_fd();
+        self.discard_pending();
 
         // Send — use libc::send directly to avoid fd ownership issues.
         let sent = unsafe {

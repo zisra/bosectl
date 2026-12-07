@@ -40,12 +40,16 @@ CATALOG = {
     0x4015: BoseDevice(0x4015, "stetson",    "Hearphones",                           "headphones", None),
     0x4020: BoseDevice(0x4020, "baywolf",    "QuietComfort 35 II",                   "headphones", "qc35"),
     0x4021: BoseDevice(0x4021, "atlas",      "ProFlight",                            "headphones", None),
-    0x4024: BoseDevice(0x4024, "goodyear",   "Noise Cancelling Headphones 700",      "headphones", None),
+    0x4024: BoseDevice(0x4024, "goodyear",   "Noise Cancelling Headphones 700",      "headphones", "nc700"),
     0x402B: BoseDevice(0x402B, "beanie",     "Hearphones II",                        "headphones", None),
-    0x4039: BoseDevice(0x4039, "duran",      "QuietComfort 45",                      "headphones", None),
+    0x4039: BoseDevice(0x4039, "duran",      "QuietComfort 45",                      "headphones", "qc45"),
     0x4066: BoseDevice(0x4066, "lonestarr",  "QuietComfort Ultra Headphones",        "headphones", None),
-    0x4075: BoseDevice(0x4075, "prince",     "QuietComfort Headphones",              "headphones", None),
+    0x4075: BoseDevice(0x4075, "prince",     "QuietComfort Headphones",              "headphones", "qc_prince"),
     0x4082: BoseDevice(0x4082, "wolverine",  "QuietComfort Ultra Headphones (2nd Gen)", "headphones", "qc_ultra2"),
+    # Codename unconfirmed. Firmware 8.x, MAC prefix 68:F2:1F (wolverine family),
+    # RFCOMM channel 2, 48-byte STATUS / 40-byte SETGET ModeConfig — same BMAP
+    # layout as QC Ultra 2, including the Immersion preset mode.
+    0x4083: BoseDevice(0x4083, "unconfirmed", "QuietComfort Headphones (2nd Gen)",   "headphones", "qc_ultra2"),
 
     # Earbuds
     0x4012: BoseDevice(0x4012, "ice",        "SoundSport",                           "earbuds", None),
@@ -54,14 +58,14 @@ CATALOG = {
     0x4018: BoseDevice(0x4018, "levi",       "SoundSport Free",                      "earbuds", None),
     0x402C: BoseDevice(0x402C, "celine",     "Frames",                               "earbuds", None),
     0x402D: BoseDevice(0x402D, "revel",      "Sport Earbuds",                        "earbuds", None),
-    0x402F: BoseDevice(0x402F, "lando",      "QuietComfort Earbuds",                 "earbuds", None),
+    0x402F: BoseDevice(0x402F, "lando",      "QuietComfort Earbuds",                 "earbuds", "qc_earbuds"),
     0x403A: BoseDevice(0x403A, "gwen",       "Sport Open Earbuds",                   "earbuds", None),
     0x404C: BoseDevice(0x404C, "celine_ii",  "Frames (2nd Gen)",                     "earbuds", None),
     0x4060: BoseDevice(0x4060, "olivia",     "Frames Tempo",                         "earbuds", None),
     0x4061: BoseDevice(0x4061, "vedder",     "Frames",                               "earbuds", None),
-    0x4062: BoseDevice(0x4062, "edith",      "QuietComfort Ultra Earbuds (2nd Gen)", "earbuds", "qc_ultra2"),
+    0x4062: BoseDevice(0x4062, "edith",      "QuietComfort Ultra Earbuds (2nd Gen)", "earbuds", "qc_ultra2_earbuds"),
     0x4064: BoseDevice(0x4064, "smalls",     "QuietComfort Earbuds II",              "earbuds", None),
-    0x4068: BoseDevice(0x4068, "serena",     "Ultra Open Earbuds",                   "earbuds", None),
+    0x4068: BoseDevice(0x4068, "serena",     "Ultra Open Earbuds",                   "earbuds", "ultra_open"),
     0x4072: BoseDevice(0x4072, "scotty",     "QuietComfort Ultra Earbuds",           "earbuds", None),
 
     # Speakers

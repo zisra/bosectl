@@ -8,7 +8,7 @@ Packet format: [fblock_id, function_id, flags, payload_length, ...payload]
 Flags byte:    (device_id << 6) | (port_num << 4) | (operator & 0x0F)
 """
 
-from .constants import OP_ERROR, OP_NAMES, OP_RESULT, OP_STATUS, ERROR_NAMES
+from .constants import OP_ERROR, OP_NAMES, ERROR_NAMES
 from .types import BmapResponse
 
 
@@ -39,7 +39,11 @@ def parse_response(data):
     fblock = data[0]
     func = data[1]
     op = data[2] & 0x0F
+    if op not in OP_NAMES:
+        return None
     length = data[3]
+    if len(data) < 4 + length:
+        return None
     payload = data[4:4 + length]
     return BmapResponse(fblock, func, op, payload)
 
@@ -60,6 +64,8 @@ def parse_all_responses(data):
         fblock = data[pos]
         func = data[pos + 1]
         op = data[pos + 2] & 0x0F
+        if op not in OP_NAMES:
+            break
         length = data[pos + 3]
         if pos + 4 + length > len(data):
             break  # Truncated packet
@@ -69,16 +75,15 @@ def parse_all_responses(data):
     return responses
 
 
-def find_reply(data, request):
-    """Find the packet in data that completes a request.
+def find_reply(data, request, ops):
+    """Find the packet in data that answers a request with one of ops.
 
-    Skips packets for other functions and PROCESSING acknowledgments, which
-    precede the actual reply. Returns a BmapResponse, or None if the reply
-    has not fully arrived.
+    Skips packets for other functions, such as unsolicited notifications.
+    Returns a BmapResponse, or None if the reply has not fully arrived.
     """
     for resp in parse_all_responses(data):
         if ((resp.fblock, resp.func) == (request[0], request[1]) and
-                resp.op in (OP_STATUS, OP_ERROR, OP_RESULT)):
+                resp.op in ops):
             return resp
     return None
 

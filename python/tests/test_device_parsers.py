@@ -1,14 +1,25 @@
 """Tests for device-specific parsers using real captured data."""
 
+from pathlib import Path
+
+import pytest
+
 from pybmap.devices.parsers import (
     parse_battery, parse_firmware, parse_product_name, parse_cnc,
+    parse_battery_readings,
     parse_eq, parse_buttons, parse_multipoint, parse_bool,
     parse_sidetone, parse_voice_prompts,
-    parse_mode_config_48, build_mode_config_40,
+    parse_mode_config_48, parse_mode_config_47,
+    build_mode_config_40, build_mode_config_39,
     build_eq_band, build_toggle, build_sidetone, build_voice_prompts,
     build_buttons,
 )
 from pybmap.types import ModeConfig, EqBand, ButtonMapping
+
+
+EDITH_BATTERY_CAPTURE = Path(
+    __file__
+).parents[2] / "fixtures/packets/qc-ultra2-earbuds/battery-status.hex"
 
 
 # ── Test data from real QC Ultra 2 captures ──────────────────────────────────
@@ -22,6 +33,30 @@ class TestParseBattery:
 
     def test_empty(self):
         assert parse_battery(bytes()) is None
+
+
+class TestParseBatteryReadings:
+    def test_multi_component_capture(self):
+        payload = bytes.fromhex(EDITH_BATTERY_CAPTURE.read_text().strip())
+        readings = parse_battery_readings(payload)
+        assert [(r.component_id, r.level) for r in readings] == [
+            (1, 60), (2, 60), (4, 60), (3, 80)
+        ]
+
+    def test_rejects_incomplete_record(self):
+        with pytest.raises(ValueError, match="Malformed battery response"):
+            parse_battery_readings(bytes.fromhex("50ffff"))
+
+    def test_rejects_duplicate_component(self):
+        with pytest.raises(ValueError, match="Duplicate battery component 1"):
+            parse_battery_readings(bytes.fromhex("3cffff0150ffff01"))
+
+    def test_preserves_shuffled_component_ids(self):
+        payload = bytes.fromhex("50ffff0332ffff0946ffff043cffff013cffff02")
+        readings = parse_battery_readings(payload)
+        assert [(r.component_id, r.level) for r in readings] == [
+            (3, 80), (9, 50), (4, 70), (1, 60), (2, 60)
+        ]
 
 
 class TestParseFirmware:
@@ -153,12 +188,17 @@ class TestBuildButtons:
 
 class TestParseMultipoint:
     def test_from_capture(self):
-        # "1.10": "07" — bit 1 set (0x02), multipoint on
+        # "1.10": "07" — bit 0 set (0x01), multipoint on
         payload = bytes.fromhex("07")
         assert parse_multipoint(payload) is True
 
+    def test_enabled_bit_is_bit0(self):
+        assert parse_multipoint(bytes([0x01])) is True
+
     def test_disabled(self):
-        assert parse_multipoint(bytes([0x01])) is False  # bit 1 not set
+        # Seen on QC Ultra 2 after SETGET 00: bit 1 (supported) stays set,
+        # bit 0 (enabled) is clear.
+        assert parse_multipoint(bytes([0x06])) is False
 
     def test_empty(self):
         assert parse_multipoint(bytes()) is False
@@ -245,6 +285,34 @@ class TestBuildModeConfig:
         assert config.wind_block is True
         assert config.anc_toggle is True
 
+    def test_prince_payload_length(self):
+        payload = build_mode_config_39(
+            mode_idx=3, name="Music", cnc_level=5,
+            spatial=0, wind_block=1, prompt_b1=0, prompt_b2=12,
+        )
+        assert len(payload) == 39
+        assert payload[0] == 3
+        assert payload[1] == 0
+        assert payload[2] == 12
+        assert payload[3:8] == b"Music"
+        assert payload[35] == 5
+        assert payload[36] == 0
+        assert payload[37] == 0
+        assert payload[38] == 1
+
+    def test_prince_roundtrip_39(self):
+        payload = build_mode_config_39(
+            mode_idx=2, name="Commute", cnc_level=0,
+            spatial=0, wind_block=1, prompt_b1=0, prompt_b2=7,
+        )
+        config = parse_mode_config_47(payload)
+        assert config is not None
+        assert config.mode_idx == 2
+        assert config.name == "Commute"
+        assert config.cnc_level == 0
+        assert config.wind_block is True
+        assert config.anc_toggle is False
+
 
 class TestParseModeConfig48:
     def test_too_short(self):
@@ -256,6 +324,39 @@ class TestParseModeConfig48:
         config = parse_mode_config_48(payload)
         assert config is not None
         assert config.mode_idx == 5
+
+
+class TestParseModeConfig47:
+    def test_from_prince_music_capture(self):
+        payload = bytes.fromhex(
+            "03000c0101004d757369630000000000000000000000000000000000"
+            "00000000000000000000000000090500000000"
+        )
+        config = parse_mode_config_47(payload)
+        assert config is not None
+        assert config.mode_idx == 3
+        assert config.prompt_bytes == (0, 12)
+        assert config.name == "Music"
+        assert config.editable is True
+        assert config.configured is True
+        assert config.cnc_level == 5
+        assert config.auto_cnc is False
+        assert config.spatial == 0
+        assert config.wind_block is False
+        assert config.anc_toggle is False
+
+    def test_from_prince_commute_capture(self):
+        payload = bytes.fromhex(
+            "020007010100436f6d6d757465000000000000000000000000000000"
+            "00000000000000000000000000090000000001"
+        )
+        config = parse_mode_config_47(payload)
+        assert config is not None
+        assert config.mode_idx == 2
+        assert config.prompt_bytes == (0, 7)
+        assert config.name == "Commute"
+        assert config.cnc_level == 0
+        assert config.wind_block is True
 
 
 # ── Builder Tests ────────────────────────────────────────────────────────────
@@ -286,3 +387,37 @@ class TestBuilders:
     def test_voice_prompts_off(self):
         payload = build_voice_prompts(False, 1)  # US English, off
         assert payload == bytes([0x01])  # bit5=0, lang=1
+
+
+class TestParseModeConfig48WindBlockOffset:
+    """Byte 45 of a 48-byte STATUS mirrors the editable flag; wind is byte 46.
+
+    Before the fix every empty custom slot parsed as wind_block=True because
+    [45] is 1 on all editable slots.
+    """
+
+    @staticmethod
+    def _status(wind, byte45=1):
+        p = bytearray(48)
+        p[0] = 4
+        p[3] = 1                 # editable
+        p[6:10] = b"None"
+        p[41] = 0x1d
+        p[45] = byte45           # mirrors editable, not wind
+        p[46] = wind
+        return bytes(p)
+
+    def test_empty_custom_slot_wind_off(self):
+        config = parse_mode_config_48(self._status(0))
+        assert config.editable is True
+        assert config.wind_block is False
+
+    def test_wind_on_moves_byte_46(self):
+        config = parse_mode_config_48(self._status(1))
+        assert config.wind_block is True
+
+    def test_wind_read_from_byte_46_not_45(self):
+        # Byte 45 clear and byte 46 set: only a parser reading byte 46
+        # reports wind block on.
+        config = parse_mode_config_48(self._status(1, byte45=0))
+        assert config.wind_block is True

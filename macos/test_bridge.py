@@ -13,6 +13,9 @@ class Headphones:
     def has_feature(self, name):
         return name in {"anr", "sidetone"}
 
+    def can_write(self, name):
+        return self.has_feature(name)
+
     def battery(self):
         return 74
 
@@ -97,6 +100,22 @@ class BridgeTests(unittest.TestCase):
                 Session().handle({"among": ["other-earbuds"]})
         find.assert_called_once_with(["other-earbuds"])
         connect.assert_not_called()
+
+    def test_read_only_settings_get_no_control(self):
+        device = Headphones()
+        device.can_write = lambda name: name == "sidetone"
+        self.assertNotIn("anr", read_device(device))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            update_device(device, "anr", "low")
+
+    def test_mode_switch_waits_for_a_late_change(self):
+        device = Headphones()
+        device.has_feature = lambda name: name == "current_mode"
+        device.set_mode = lambda _: None
+        modes = iter([0, 0, 2])
+        device.mode_idx = lambda: next(modes)
+        update_device(device, "mode", 2)
+        self.assertIsNone(next(modes, None))
 
     def test_lost_connection_is_not_reported_as_missing_settings(self):
         device = Headphones()
