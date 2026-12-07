@@ -120,15 +120,15 @@ macos-app: ## Build the native macOS application
 	bash macos/build.sh
 
 # Moves the app instead of copying it, so macOS doesn't list it twice.
+MACOS_APP = $(DIST)/macos.noindex/BoseControl.app
 LSREGISTER = /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 macos-install: macos-app ## Build the macOS application and install it in /Applications
-	-osascript -e 'if application id "org.bosectl.BoseControl" is running then quit application id "org.bosectl.BoseControl"'
-	@sleep 1
+	-@pkill -x BoseControl && sleep 1
 	rm -rf /Applications/BoseControl.app
-	ditto $(DIST)/BoseControl.app /Applications/BoseControl.app
-	-$(LSREGISTER) -u "$(CURDIR)/$(DIST)/BoseControl.app"
-	rm -rf $(DIST)/BoseControl.app
+	ditto $(MACOS_APP) /Applications/BoseControl.app
+	-@$(LSREGISTER) -u "$(CURDIR)/$(MACOS_APP)" >/dev/null 2>&1
+	rm -rf $(MACOS_APP)
 	open /Applications/BoseControl.app
 
 artifacts: rust-build cpp-build ## Build release binaries with checksums

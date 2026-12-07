@@ -171,7 +171,8 @@ Bluetooth backend as the Python CLI. Controls follow the connected model,
 with listening modes, noise control, immersive audio, and three-band EQ on
 QuietComfort Ultra Headphones (2nd Gen), and noise reduction on QC35 and QC35 II.
 The menu bar panel switches modes and sets the volume in 1% steps for any
-output, with or without Bose headphones. Modes also have shortcuts (⌘1–⌘4). Sidetone,
+output, with or without Bose headphones. With the panel open, ↑ and ↓ move
+the volume by one step of the headphones' own scale. Modes also have shortcuts (⌘1–⌘4). Sidetone,
 multipoint, and other device preferences are in Settings (⌘,).
 
 With Xcode or the macOS command line tools and Python 3 installed, run:
@@ -182,7 +183,7 @@ make macos-install
 ```
 
 This installs the app in `/Applications` and opens it. Use `make macos-app` to only
-build it in `dist/`.
+build it in `dist/macos.noindex/`.
 
 Pair and connect your headphones in System Settings → Bluetooth. Allow
 Bluetooth access if macOS prompts. The app detects headphones as they connect

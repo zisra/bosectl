@@ -16,6 +16,9 @@ class Headphones:
     def can_write(self, name):
         return self.has_feature(name)
 
+    def volume(self):
+        raise BmapTimeoutError("No response from device")
+
     def battery(self):
         return 74
 
@@ -100,6 +103,14 @@ class BridgeTests(unittest.TestCase):
                 Session().handle({"among": ["other-earbuds"]})
         find.assert_called_once_with(["other-earbuds"])
         connect.assert_not_called()
+
+    def test_volume_steps_are_optional(self):
+        device = Headphones()
+        snapshot = read_device(device)
+        self.assertIsNone(snapshot["volumeSteps"])
+        self.assertEqual(snapshot["unavailable"], ["Sidetone"])
+        device.volume = lambda: (5, 31)
+        self.assertEqual(read_device(device)["volumeSteps"], 31)
 
     def test_read_only_settings_get_no_control(self):
         device = Headphones()

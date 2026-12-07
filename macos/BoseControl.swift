@@ -54,13 +54,26 @@ struct BoseControlApp: App {
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         LoginItem.enableOnFirstLaunch()
-        // Start quietly when macOS opens the app at login.
         let event = NSAppleEventManager.shared().currentAppleEvent
         if event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem {
-            DispatchQueue.main.async {
-                NSApp.windows.first { $0.identifier?.rawValue == "main" }?.close()
-            }
+            startInBackground()
         }
+    }
+
+    /// At login, show only the menu bar icon until a window is opened.
+    private func startInBackground() {
+        NSApp.windows.first { $0.identifier?.rawValue == "main" }?.close()
+        // Without the menu bar icon, the Dock is the only way to reach the app.
+        guard UserDefaults.standard.object(forKey: "showInMenuBar") as? Bool ?? true else { return }
+        NSApp.setActivationPolicy(.accessory)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowOpened), name: NSWindow.didBecomeKeyNotification, object: nil)
+    }
+
+    @objc private func windowOpened(_ notification: Notification) {
+        // The menu bar panel has no title bar.
+        guard (notification.object as? NSWindow)?.styleMask.contains(.titled) == true else { return }
+        NSApp.setActivationPolicy(.regular)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -96,7 +109,7 @@ private struct MainView: View {
 
     var body: some View {
         Form {
-            Section(volume.outputName == store.headphones?.title ? "Volume" : volume.outputName) { VolumeRow(volume: volume) }
+            Section(store.isOutput(of: volume) ? "Volume" : volume.outputName) { VolumeRow(volume: volume) }
             if let device = store.headphones {
                 controls(device)
             } else {
@@ -234,6 +247,11 @@ private struct ModePicker: View {
     }
 }
 
+private extension HeadphoneStore {
+    /// Whether the Mac’s sound is playing on these headphones.
+    func isOutput(of volume: VolumeControl) -> Bool { headphones != nil && address == volume.outputAddress }
+}
+
 // MARK: - Settings and menus
 
 private struct SettingsView: View {
@@ -288,7 +306,7 @@ private struct MenuBarPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // One heading is enough when the sound is playing on the headphones.
-            let isOutput = volume.outputName == store.headphones?.title
+            let isOutput = store.isOutput(of: volume)
             heading(volume.outputName, battery: isOutput ? store.headphones?.battery : nil)
             VolumeRow(volume: volume, isEditable: false)
             if let device = store.headphones {
@@ -313,6 +331,9 @@ private struct MenuBarPanel: View {
         }
         .padding(14)
         .frame(width: 310)
+        .background(VolumeKeys { up in
+            volume.step(up: up, steps: store.isOutput(of: volume) ? store.headphones?.volumeSteps : nil)
+        })
         .onAppear(perform: store.refreshQuietly)
     }
 

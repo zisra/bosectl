@@ -11,8 +11,10 @@ if [[ ! -x "$python" ]] || ! "$python" -c 'import IOBluetooth, objc'; then
 fi
 python="$("$python" -c 'import os, sys; print(os.path.abspath(sys.executable))')"
 
-mkdir -p dist build
-staging="$(mktemp -d "$repo/dist/.bose-control.XXXXXX")"
+# Spotlight skips .noindex folders, so the build isn't listed beside the installed app.
+dist="$repo/dist/macos.noindex"
+mkdir -p "$dist" build
+staging="$(mktemp -d "$dist/.bose-control.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 app="$staging/BoseControl.app"
 contents="$app/Contents"
@@ -39,7 +41,7 @@ PYTHONDONTWRITEBYTECODE=1 "$python" "$contents/Resources/bridge.py" --check |
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 
-output="$repo/dist/BoseControl.app"
+output="$dist/BoseControl.app"
 if [[ -d "$output" ]]; then
     mv "$output" "$staging/previous.app"
 fi

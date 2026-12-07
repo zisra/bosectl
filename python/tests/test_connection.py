@@ -356,6 +356,18 @@ class TestErrorHandling:
         assert exc_info.value.error_code == 8
 
 
+class TestVolume:
+    def test_level_and_maximum(self):
+        # Captured from a QC Ultra 2 on firmware 10.12.14.
+        transport = MockTransport()
+        transport.add_response(5, 5, OP_STATUS, bytes.fromhex("1f05"))
+        assert BmapConnection(transport, qc_ultra2).volume() == (5, 31)
+
+    def test_unsupported(self):
+        with pytest.raises(BmapDeviceError):
+            BmapConnection(MockTransport(), qc_ultra2).volume()
+
+
 class TestWrites:
     def make(self, *responses):
         transport = MockTransport()

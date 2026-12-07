@@ -8,6 +8,8 @@ final class VolumeControl: ObservableObject {
     /// 0–100, or nil when the output has no software volume, like many HDMI displays.
     @Published private(set) var percent: Int?
     @Published private(set) var isMuted = false
+    /// Bluetooth address like "00-11-22-33-44-55"; other outputs have some other identifier.
+    private(set) var outputAddress = ""
 
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var listener: AudioObjectPropertyListenerBlock?
@@ -38,6 +40,24 @@ final class VolumeControl: ObservableObject {
         if write(Self.volume, Float32(value) / 100) { percent = value }
     }
 
+    /// Moves one step up or down. Pass the headphones’ own number of steps to move by
+    /// exactly one of them; otherwise steps match the Mac’s volume keys.
+    func step(up: Bool, steps: Int?) {
+        guard let percent else { return }
+        if let steps, steps > 0 {
+            // Bluetooth carries volume as 0–127, rounded up. The headphones round that down
+            // to a step, except that anything audible is at least the first one.
+            func level(_ percent: Int) -> Int {
+                percent == 0 ? 0 : max(1, (percent * 127 + 99) / 100 * steps / 127)
+            }
+            let target = max(0, level(percent) + (up ? 1 : -1))
+            set((0...100).first { level($0) >= target } ?? 100)
+        } else {
+            let stops = (0...16).map { Int((Double($0) * 6.25).rounded()) }
+            set((up ? stops.first { $0 > percent } : stops.last { $0 < percent }) ?? percent)
+        }
+    }
+
     func toggleMute() { setMuted(!isMuted) }
 
     private func setMuted(_ muted: Bool) {
@@ -58,14 +78,18 @@ final class VolumeControl: ObservableObject {
         for var property in properties { AudioObjectAddPropertyListenerBlock(device, &property, .main, listener) }
         self.listener = listener
 
-        var name: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout.size(ofValue: name))
-        var property = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let status = AudioObjectGetPropertyData(device, &property, 0, nil, &size, &name)
-        outputName = status == noErr ? (name?.takeRetainedValue() as String?) ?? "" : ""
+        outputAddress = readString(kAudioDevicePropertyDeviceUID).prefix { $0 != ":" }.lowercased()
+        outputName = readString(kAudioObjectPropertyName)
         reload()
+    }
+
+    private func readString(_ selector: AudioObjectPropertySelector) -> String {
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        var property = AudioObjectPropertyAddress(
+            mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let status = AudioObjectGetPropertyData(device, &property, 0, nil, &size, &value)
+        return status == noErr ? (value?.takeRetainedValue() as String?) ?? "" : ""
     }
 
     private func reload() {
@@ -122,16 +146,7 @@ struct VolumeRow: View {
                     .labelsHidden()
                     .accessibilityValue("\(percent)%")
                 if isEditable {
-                    HStack(spacing: 2) {
-                        TextField("Volume", value: Binding(get: { percent }, set: volume.set), format: .number)
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
-                            .multilineTextAlignment(.trailing)
-                            .monospacedDigit()
-                            .frame(width: 42)
-                            .accessibilityLabel("Volume percentage")
-                        Text("%").foregroundStyle(.secondary)
-                    }
+                    PercentField(percent: percent, commit: volume.set)
                 } else {
                     Text("\(percent)%")
                         .monospacedDigit()
@@ -144,6 +159,83 @@ struct VolumeRow: View {
             Text("This output’s volume can’t be changed from the Mac.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Applies a typed percentage only on Return, so a half-typed number is never
+/// heard. Esc or leaving the field restores the current volume.
+private struct PercentField: View {
+    let percent: Int
+    let commit: (Int) -> Void
+
+    private final class Draft: ObservableObject {
+        @Published var text: String?
+    }
+
+    @StateObject private var draft = Draft()
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 2) {
+            TextField("Volume", text: Binding(
+                get: { draft.text ?? "\(percent)" },
+                set: { if $0 != draft.text ?? "\(percent)" { draft.text = String($0.filter(\.isNumber).prefix(3)) } }
+            ))
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .multilineTextAlignment(.trailing)
+            .monospacedDigit()
+            .frame(width: 42)
+            .accessibilityLabel("Volume percentage")
+            .help("Press Return to apply")
+            .focused($isFocused)
+            .onSubmit {
+                if let value = draft.text.flatMap({ Int($0) }) { commit(value) }
+                draft.text = nil
+                isFocused = false
+            }
+            .onExitCommand {
+                draft.text = nil
+                isFocused = false
+            }
+            .onChange(of: isFocused) { _, focused in
+                if !focused { draft.text = nil }
+            }
+            Text("%").foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Calls `step` for the up and down arrow keys while its window has the keyboard.
+struct VolumeKeys: NSViewRepresentable {
+    let step: (_ up: Bool) -> Void
+
+    func makeNSView(context: Context) -> KeyView { KeyView() }
+    func updateNSView(_ view: KeyView, context: Context) { view.step = step }
+
+    final class KeyView: NSView {
+        var step: ((Bool) -> Void)?
+        private var monitor: Any?
+        private var lastStep = 0.0
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = window == nil ? nil : NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                self?.handle(event) == true ? nil : event
+            }
+        }
+
+        private func handle(_ event: NSEvent) -> Bool {
+            guard let window, event.window === window, [125, 126].contains(event.keyCode),
+                  event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) else { return false }
+            // Holding a key at full repeat speed would reach maximum volume in about a second.
+            if !event.isARepeat || event.timestamp - lastStep >= 0.15 {
+                lastStep = event.timestamp
+                step?(event.keyCode == 126)
+            }
+            return true
         }
     }
 }

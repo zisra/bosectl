@@ -53,6 +53,8 @@ struct Headphones: Codable {
     var autoPause: Bool?
     var autoAnswer: Bool?
     var prompts: Bool?
+    /// Volume levels above silence that the headphones can produce.
+    var volumeSteps: Int?
     var unavailable: [String]
 
     var title: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? model }
@@ -259,7 +261,8 @@ final class HeadphoneStore: ObservableObject {
     private var pending: [Change] = []
     private var pendingRefresh: Refresh?
     private var isRunning = false
-    private var address: String?
+    /// Formatted like `VolumeControl.outputAddress`.
+    private(set) var address: String?
     private var connected: Set<String> = []
 
     init(demo: Bool) {

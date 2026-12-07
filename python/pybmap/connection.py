@@ -303,6 +303,18 @@ class BmapConnection:
         """
         return self._get("source")
 
+    def volume(self):
+        """Headphone volume as a (level, maximum) tuple, from [5.5].
+
+        Read-only, and checked on the QC Ultra 2 only. Devices without this
+        function raise BmapError.
+        """
+        reply = self._check_reply(
+            self._transport.send_recv(bmap_packet(5, 5, OP_GET)), 5, 5)
+        if len(reply.payload) < 2:
+            raise BmapDeviceError("Short volume response")
+        return (reply.payload[1], reply.payload[0])
+
     def anr(self):
         """Active Noise Reduction mode (str: off/high/wind/low).
 

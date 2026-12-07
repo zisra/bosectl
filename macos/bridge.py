@@ -96,6 +96,14 @@ def read_device(device, *, fields=None, previous=None):
                 for b in bands
             ]
         read("eq", "Equalizer", read_eq)
+    if fields is None:
+        # Optional: without it the app uses the standard macOS volume steps.
+        try:
+            snapshot["volumeSteps"] = device.volume()[1] or None
+        except pybmap.BmapConnectionError:
+            raise
+        except pybmap.BmapError:
+            snapshot["volumeSteps"] = None
     return snapshot
 
 
