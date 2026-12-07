@@ -172,8 +172,9 @@ with listening modes, noise control, immersive audio, and three-band EQ on
 QuietComfort Ultra Headphones (2nd Gen), and noise reduction on QC35 and QC35 II.
 The menu bar panel switches modes and sets the volume in 1% steps for any
 output, with or without Bose headphones. With the panel open, ↑ and ↓ move
-the volume by one step of the headphones' own scale. Modes also have shortcuts (⌘1–⌘4).
-Right-click the menu bar icon for quick actions, Settings and Quit. Sidetone,
+the volume by one step of the headphones' own scale, or by 1% on other outputs. Modes also have shortcuts (⌘1–⌘4).
+Right-click the menu bar icon for quick actions, such as turning the
+headphones off, and for Settings and Quit. Sidetone,
 multipoint, and other device preferences are in Settings (⌘,).
 
 With Xcode or the macOS command line tools and Python 3 installed, run:
@@ -198,13 +199,14 @@ To explore the controls without paired headphones, run
 
 #### Raycast commands
 
-`macos/raycast` holds [Raycast](https://www.raycast.com) script commands for each listening mode and for
-noise cancellation. In Raycast, open Settings → Script Commands and add that folder
+`macos/raycast` holds [Raycast](https://www.raycast.com) script commands for each listening mode, for
+noise cancellation, and for turning the headphones off. In Raycast, open Settings → Script Commands and add that folder
 ([Raycast manual](https://manual.raycast.com/script-commands)).
 
-The commands open links that the app handles in the background, such as
+The mode and noise cancellation commands open links that the app handles in the background, such as
 `open -g bosecontrol://mode/quiet` and `open -g bosecontrol://noise-cancellation/toggle`. A mode link
-takes the name of any mode in the app.
+takes the name of any mode in the app. Turning the headphones off has no link, because websites can open
+links too.
 
 ### From Release Binaries (Linux)
 

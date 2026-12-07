@@ -4,7 +4,9 @@ Runs for as long as the app does, answering one JSON request per line:
     {}                              read everything
     {"quick": true}                 read only what changes on its own
     {"control": ..., "value": ...}  change a setting and read it back
+    {"control": "power", "value": false}  turn the headphones off
 Adding "among" limits which device addresses may be connected to.
+A reply with "retry" means the connection failed and a new helper may succeed.
 """
 
 import json
@@ -14,6 +16,7 @@ import time
 
 import pybmap
 from pybmap.devices import get_device
+from pybmap.errors import BmapUnreachableError
 
 # Only one process can hold the headphones' control channel, so release it
 # between bursts of requests. Reopening takes about 0.1 s.
@@ -46,6 +49,7 @@ def read_device(device, *, fields=None, previous=None):
         snapshot[key] = None
         unavailable.append(label)
 
+    snapshot["canPowerOff"] = device.can_write("power")
     if device.has_feature("product_name"):
         read("name", "Device name", device.name)
     if device.has_feature("firmware"):
@@ -182,7 +186,22 @@ class Session:
             self.address, self.model, self.snapshot = address, model, None
         self.device = pybmap.connect(mac=address, device_type=model)
 
+    def power_off(self, request):
+        # A new connection, so a failure below can't mean the old one had closed.
+        self.release()
+        self.open(request.get("among"))
+        if not self.device.can_write("power"):
+            raise ValueError("These headphones can’t be turned off from the Mac.")
+        try:
+            self.device.power_off()
+        except (pybmap.BmapConnectionError, pybmap.BmapTimeoutError):
+            pass  # They can switch off before they answer.
+        self.release()
+        return {"powerSent": True}
+
     def handle(self, request):
+        if request.get("control") == "power":
+            return self.power_off(request)
         reused = self.device is not None
         try:
             if not reused:
@@ -209,6 +228,20 @@ class Session:
         return {"snapshot": self.snapshot, "address": self.address, "warning": warning}
 
 
+def answer(session, line):
+    try:
+        return session.handle(json.loads(line))
+    except pybmap.BmapNotFoundError as error:
+        return {"error": str(error), "notFound": True}
+    except Exception as error:
+        session.release()
+        reply = {"error": str(error) or type(error).__name__}
+        # Headphones that are off or out of range will not answer a new helper either.
+        if isinstance(error, pybmap.BmapConnectionError) and not isinstance(error, BmapUnreachableError):
+            reply["retry"] = True
+        return reply
+
+
 def main():
     if sys.argv[1:] == ["--check"]:
         print(json.dumps({"ready": True}))
@@ -222,14 +255,7 @@ def main():
             line = requests.readline()
             if not line:
                 break
-            try:
-                reply = session.handle(json.loads(line))
-            except pybmap.BmapNotFoundError as error:
-                reply = {"error": str(error), "notFound": True}
-            except Exception as error:
-                session.release()
-                reply = {"error": str(error) or type(error).__name__}
-            print(json.dumps(reply), flush=True)
+            print(json.dumps(answer(session, line)), flush=True)
     session.release()
 
 

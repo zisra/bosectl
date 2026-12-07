@@ -43,6 +43,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(windowsChanged), name: name, object: nil)
         }
+        // Sent by macos/raycast/turn-off.sh.
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(turnOffRequested), name: .init("org.bosectl.BoseControl.turnOff"),
+            object: nil, suspensionBehavior: .deliverImmediately)
         // At login or when launched by a link, show only the menu bar icon.
         let event = NSAppleEventManager.shared().currentAppleEvent
         let isLogin = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
@@ -51,6 +55,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             updateDockIcon()
         }
     }
+
+    @MainActor @objc private func turnOffRequested() { HeadphoneStore.shared.powerOff() }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         urls.forEach(HeadphoneStore.shared.open)
@@ -261,6 +267,11 @@ private struct ModePicker: View {
 private extension HeadphoneStore {
     /// Whether the Mac’s sound is playing on these headphones.
     func isOutput(of volume: VolumeControl) -> Bool { headphones != nil && address == volume.outputAddress }
+
+    /// The headphones’ own number of steps, or nil for other outputs.
+    func volumeSteps(of volume: VolumeControl) -> Int? {
+        isOutput(of: volume) ? headphones?.volumeSteps.flatMap { $0 > 0 ? $0 : nil } : nil
+    }
 }
 
 // MARK: - Settings and menus
@@ -332,6 +343,9 @@ private struct MenuBarIcon: View {
         }
         if store.headphones == nil {
             items.append(ActionItem("Connect Headphones", action: store.refresh))
+        }
+        if store.headphones?.canPowerOff == true {
+            items.append(ActionItem("Turn Off Headphones", action: store.powerOff))
         }
         return items + [
             .separator(),
@@ -436,8 +450,8 @@ private struct MenuBarPanel: View {
         }
         .padding(14)
         .frame(width: 310)
-        .background(VolumeKeys { up in
-            volume.step(up: up, steps: store.isOutput(of: volume) ? store.headphones?.volumeSteps : nil)
+        .background(VolumeKeys(steps: store.volumeSteps(of: volume)) { up in
+            volume.step(up: up, steps: store.volumeSteps(of: volume))
         })
         .onAppear(perform: store.refreshQuietly)
     }

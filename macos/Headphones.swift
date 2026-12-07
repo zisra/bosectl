@@ -55,6 +55,7 @@ struct Headphones: Codable {
     var prompts: Bool?
     /// Volume levels above silence that the headphones can produce.
     var volumeSteps: Int?
+    var canPowerOff: Bool?
     var unavailable: [String]
 
     var title: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? model }
@@ -132,6 +133,8 @@ private struct BridgeReply: Decodable, Sendable {
     var warning: String?
     var error: String?
     var notFound: Bool?
+    var retry: Bool?
+    var powerSent: Bool?
 }
 
 private struct BridgeError: LocalizedError {
@@ -172,7 +175,14 @@ private final class Bridge: @unchecked Sendable {
                 if chunk.isEmpty { throw CocoaError(.fileReadUnknown) }
                 line += chunk
             }
-            return try JSONDecoder().decode(BridgeReply.self, from: line)
+            let reply = try JSONDecoder().decode(BridgeReply.self, from: line)
+            if reply.retry == true {
+                // macOS can report a failure and then open the channel anyway. Nothing holds
+                // that channel, so it blocks every later attempt until the helper exits.
+                process.terminate()
+                self.process = nil
+            }
+            return reply
         } catch {
             process.terminate()
             self.process = nil
@@ -319,8 +329,12 @@ final class HeadphoneStore: ObservableObject {
         run()
     }
 
+    func powerOff() {
+        if headphones?.canPowerOff == true { update("power", .toggle(false)) }
+    }
+
     /// Handles bosecontrol://mode/<name> and bosecontrol://noise-cancellation/toggle.
-    /// Any app or website can open these, so they must stay harmless: no volume, no settings.
+    /// Any app or website can open these, so they must stay harmless: no volume, power or settings.
     func open(_ url: URL) {
         guard let headphones else {
             // The link may have launched the app, so give the headphones time to connect.
@@ -351,8 +365,24 @@ final class HeadphoneStore: ObservableObject {
         if let address, previous.contains(address), !connected.contains(address) {
             disconnect(message: nil)
         } else if confirmed == nil, !connected.subtracting(previous).isEmpty {
-            detect()
+            // Opening the control channel while macOS is still connecting often fails.
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                if confirmed == nil, !connected.isEmpty { detect() }
+            }
         }
+    }
+
+    /// Repeats a request whose connection failed, as long as the headphones are still here.
+    private func send(_ request: BridgeRequest) async throws -> BridgeReply {
+        var reply = try await bridge.send(request)
+        for delay in [1, 3] {
+            guard reply.retry == true else { break }
+            try await Task.sleep(for: .seconds(delay))
+            if let among = request.among, connected.isDisjoint(with: among) { break }
+            reply = try await bridge.send(request)
+        }
+        return reply
     }
 
     private func disconnect(message: String?) {
@@ -371,11 +401,13 @@ final class HeadphoneStore: ObservableObject {
             while let request = nextRequest() {
                 isConnecting = confirmed == nil
                 do {
-                    let reply = try await bridge.send(request)
+                    let reply = try await send(request)
                     if reply.notFound == true, request.among != nil {
                         disconnect(message: nil)  // Other audio devices are not a problem to report.
                         continue
                     }
+                    // The controls go away once macOS reports that the headphones have disconnected.
+                    if reply.powerSent == true { continue }
                     guard let snapshot = reply.snapshot else {
                         throw BridgeError(message: reply.error ?? "The headphones returned no status.")
                     }

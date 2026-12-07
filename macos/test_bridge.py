@@ -2,8 +2,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from bridge import Session, apply_and_read, read_device, update_device
-from pybmap.errors import BmapConnectionError, BmapNotFoundError, BmapTimeoutError
+from bridge import Session, answer, apply_and_read, read_device, update_device
+from pybmap.errors import BmapConnectionError, BmapNotFoundError, BmapTimeoutError, BmapUnreachableError
 
 
 class Headphones:
@@ -103,6 +103,38 @@ class BridgeTests(unittest.TestCase):
                 Session().handle({"among": ["other-earbuds"]})
         find.assert_called_once_with(["other-earbuds"])
         connect.assert_not_called()
+
+    def test_only_a_failed_channel_asks_for_a_new_helper(self):
+        for error, retry in ((BmapConnectionError("channel"), True),
+                             (BmapUnreachableError("off"), None),
+                             (BmapNotFoundError("none"), None),
+                             (BmapTimeoutError("silent"), None)):
+            with self.subTest(type(error).__name__), \
+                    mock.patch("bridge.pybmap.find_bmap_device", return_value=("mac", "qc35")), \
+                    mock.patch("bridge.pybmap.connect", side_effect=error):
+                self.assertEqual(answer(Session(), "{}").get("retry"), retry)
+
+    def test_power_off_succeeds_when_the_headphones_drop_first(self):
+        for error in (None, BmapConnectionError("closed"), BmapTimeoutError("silent")):
+            device = Headphones()
+            device.can_write = lambda name: name == "power"
+            device.power_off = mock.Mock(side_effect=error)
+            device.close = mock.Mock()
+            with self.subTest(error=error), \
+                    mock.patch("bridge.pybmap.find_bmap_device", return_value=("mac", "qc35")), \
+                    mock.patch("bridge.pybmap.connect", return_value=device):
+                reply = answer(Session(), '{"control": "power", "value": false}')
+            self.assertEqual(reply, {"powerSent": True})
+            device.power_off.assert_called_once()
+            device.close.assert_called_once()
+
+    def test_power_off_is_refused_where_unsupported(self):
+        device = Headphones()
+        device.power_off = lambda: self.fail("sent an unsupported command")
+        device.close = mock.Mock()
+        with mock.patch("bridge.pybmap.find_bmap_device", return_value=("mac", "qc35")), \
+                mock.patch("bridge.pybmap.connect", return_value=device):
+            self.assertIn("error", answer(Session(), '{"control": "power", "value": false}'))
 
     def test_volume_steps_are_optional(self):
         device = Headphones()

@@ -41,7 +41,7 @@ final class VolumeControl: ObservableObject {
     }
 
     /// Moves one step up or down. Pass the headphones’ own number of steps to move by
-    /// exactly one of them; otherwise steps match the Mac’s volume keys.
+    /// exactly one of them, since they ignore anything smaller; otherwise steps are 1%.
     func step(up: Bool, steps: Int?) {
         guard let percent else { return }
         if let steps, steps > 0 {
@@ -53,8 +53,7 @@ final class VolumeControl: ObservableObject {
             let target = max(0, level(percent) + (up ? 1 : -1))
             set((0...100).first { level($0) >= target } ?? 100)
         } else {
-            let stops = (0...16).map { Int((Double($0) * 6.25).rounded()) }
-            set((up ? stops.first { $0 > percent } : stops.last { $0 < percent }) ?? percent)
+            set(percent + (up ? 1 : -1))
         }
     }
 
@@ -209,13 +208,20 @@ private struct PercentField: View {
 
 /// Calls `step` for the up and down arrow keys while its window has the keyboard.
 struct VolumeKeys: NSViewRepresentable {
+    let steps: Int?
     let step: (_ up: Bool) -> Void
 
     func makeNSView(context: Context) -> KeyView { KeyView() }
-    func updateNSView(_ view: KeyView, context: Context) { view.step = step }
+    func updateNSView(_ view: KeyView, context: Context) {
+        view.step = step
+        // Holding a key at full repeat speed would reach maximum volume too quickly,
+        // so going from silent to full takes about five seconds.
+        view.repeatInterval = 5 / Double(steps ?? 100)
+    }
 
     final class KeyView: NSView {
         var step: ((Bool) -> Void)?
+        var repeatInterval = 0.15
         private var monitor: Any?
         private var lastStep = 0.0
 
@@ -230,8 +236,7 @@ struct VolumeKeys: NSViewRepresentable {
         private func handle(_ event: NSEvent) -> Bool {
             guard let window, event.window === window, [125, 126].contains(event.keyCode),
                   event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) else { return false }
-            // Holding a key at full repeat speed would reach maximum volume in about a second.
-            if !event.isARepeat || event.timestamp - lastStep >= 0.15 {
+            if !event.isARepeat || event.timestamp - lastStep >= repeatInterval {
                 lastStep = event.timestamp
                 step?(event.keyCode == 126)
             }
