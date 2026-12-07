@@ -6,10 +6,11 @@ if sys.platform == "darwin":
     from IOBluetooth import IOBluetoothDevice
     from .catalog import lookup_device
 
-    def find_bmap_device():
+    def find_bmap_device(among=None):
         """Auto-detect a paired, connected BMAP-capable Bluetooth device on macOS.
 
         Prioritizes connected devices over paired-but-disconnected ones.
+        Pass addresses like "00-11-22-33-44-55" as among to consider only those.
         Returns (mac, device_type) tuple, or (None, None) if not found.
         """
         candidates = []
@@ -17,6 +18,8 @@ if sys.platform == "darwin":
             for device in IOBluetoothDevice.pairedDevices():
                 pid = device.productID()
                 entry = lookup_device(pid)
+                if among is not None and device.getAddressString().lower() not in among:
+                    continue
                 if entry and entry.config:
                     # device.getAddressString() returns something like "68-f2-1f-0d-f5-11"
                     candidates.append((device.getAddressString(), entry.config, device.isConnected()))

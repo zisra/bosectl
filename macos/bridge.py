@@ -1,10 +1,23 @@
-"""JSON interface from the macOS app to the existing Python Bluetooth backend."""
+"""JSON interface from the macOS app to the existing Python Bluetooth backend.
+
+Runs for as long as the app does, answering one JSON request per line:
+    {}                              read everything
+    {"quick": true}                 read only what changes on its own
+    {"control": ..., "value": ...}  change a setting and read it back
+Adding "among" limits which device addresses may be connected to.
+"""
 
 import json
+import select
 import sys
 
 import pybmap
 from pybmap.devices import get_device
+
+# Only one process can hold the headphones' control channel, so release it
+# between bursts of requests. Reopening takes about 0.1 s.
+IDLE_SECONDS = 3
+QUICK_FIELDS = {"battery", "mode", "audio", "anr", "eq"}
 
 
 def read_device(device, *, fields=None, previous=None):
@@ -12,7 +25,7 @@ def read_device(device, *, fields=None, previous=None):
     unavailable = list(snapshot.get("unavailable", []))
     snapshot["unavailable"] = unavailable
 
-    if fields is None:
+    if fields is None or "battery" in fields:
         snapshot["battery"] = device.battery()
 
     def read(key, label, getter):
@@ -25,6 +38,8 @@ def read_device(device, *, fields=None, previous=None):
             if value is not None:
                 snapshot[key] = value
                 return
+        except pybmap.BmapConnectionError:
+            raise
         except pybmap.BmapError:
             pass
         snapshot[key] = None
@@ -50,12 +65,12 @@ def read_device(device, *, fields=None, previous=None):
             modes = {entry["idx"]: name for name, entry in device.preset_modes.items()}
             if device.has_feature("get_all_modes"):
                 read("profiles", "Custom modes", lambda: [
-                    {"id": p.mode_idx, "name": p.name, "command": p.name}
+                    {"id": p.mode_idx, "name": p.name, "icon": "custom"}
                     for p in device.profiles()
                     if p.editable and p.configured and p.name and p.mode_idx not in modes
                 ])
             snapshot["profiles"] = [
-                {"id": idx, "name": name.capitalize(), "command": name}
+                {"id": idx, "name": name.capitalize(), "icon": name}
                 for idx, name in sorted(modes.items())
             ] + (snapshot.get("profiles") or [])
         read("mode", "Active mode", device.mode_idx)
@@ -110,6 +125,8 @@ def apply_and_read(device, control, value, previous):
     warning = None
     try:
         update_device(device, control, value)
+    except pybmap.BmapConnectionError:
+        raise
     except (pybmap.BmapError, ValueError) as error:
         warning = str(error)
     fields = {control}
@@ -119,7 +136,6 @@ def apply_and_read(device, control, value, previous):
         fields = {"audio"}
     snapshot = read_device(device, fields=fields if previous else None, previous=previous)
     if control == "eq" and warning is None:
-        # EQ band writes in the backend do not check individual acknowledgments.
         if [band["value"] for band in snapshot.get("eq") or []] != value:
             warning = "Couldn’t confirm every EQ value on the headphones."
     if warning is None and any(key in snapshot and snapshot[key] is None for key in fields):
@@ -127,30 +143,75 @@ def apply_and_read(device, control, value, previous):
     return snapshot, warning
 
 
-def main():
-    try:
-        request = json.loads(sys.argv[1])
-        if request.get("check"):
-            print(json.dumps({"ready": True}))
-            return
-        address, model = request.get("address"), request.get("deviceType")
+class Session:
+    """Keeps the connection and last known state between requests."""
+
+    def __init__(self):
+        self.address = self.model = self.device = self.snapshot = None
+
+    def release(self):
+        if self.device:
+            self.device.close()
+            self.device = None
+
+    def open(self, among=None):
+        address, model = pybmap.find_bmap_device(among)
         if not address:
-            address, model = pybmap.find_bmap_device()
-            if not address:
-                raise pybmap.BmapNotFoundError(
-                    "Connect your QuietComfort headphones in System Settings → Bluetooth, then try again."
-                )
+            raise pybmap.BmapNotFoundError("No supported Bose headphones are paired with this Mac.")
         get_device(model)  # Validate the model before opening an RFCOMM channel.
-        with pybmap.connect(mac=address, device_type=model) as device:
-            warning = None
-            if control := request.get("control"):
-                snapshot, warning = apply_and_read(device, control, request["value"], request.get("previous"))
-            else:
-                snapshot = read_device(device)
-        print(json.dumps({"snapshot": snapshot, "address": address,
-                          "deviceType": model, "warning": warning}))
-    except Exception as error:
-        print(json.dumps({"error": str(error) or type(error).__name__}))
+        if address != self.address:
+            self.address, self.model, self.snapshot = address, model, None
+        self.device = pybmap.connect(mac=address, device_type=model)
+
+    def handle(self, request):
+        reused = self.device is not None
+        try:
+            if not reused:
+                self.open(request.get("among"))
+            return self.run(request)
+        except pybmap.BmapConnectionError:
+            self.release()
+            if not reused:
+                raise
+            # The channel closed while idle. Every request is safe to repeat.
+            self.open(request.get("among"))
+            return self.run(request)
+
+    def run(self, request):
+        warning = None
+        if control := request.get("control"):
+            self.snapshot, warning = apply_and_read(
+                self.device, control, request["value"], self.snapshot)
+        else:
+            quick = request.get("quick") and self.snapshot
+            self.snapshot = read_device(
+                self.device, fields=QUICK_FIELDS if quick else None,
+                previous=self.snapshot if quick else None)
+        return {"snapshot": self.snapshot, "address": self.address, "warning": warning}
+
+
+def main():
+    if sys.argv[1:] == ["--check"]:
+        print(json.dumps({"ready": True}))
+        return
+    session = Session()
+    # Unbuffered, so select() sees every request that has not been read.
+    with open(0, "rb", buffering=0) as requests:
+        while True:
+            if session.device and not select.select([requests], [], [], IDLE_SECONDS)[0]:
+                session.release()
+            line = requests.readline()
+            if not line:
+                break
+            try:
+                reply = session.handle(json.loads(line))
+            except pybmap.BmapNotFoundError as error:
+                reply = {"error": str(error), "notFound": True}
+            except Exception as error:
+                session.release()
+                reply = {"error": str(error) or type(error).__name__}
+            print(json.dumps(reply), flush=True)
+    session.release()
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 from pybmap.protocol import (
     bmap_packet, parse_response, parse_all_responses, fmt_response,
-    encode_mode_name,
+    encode_mode_name, find_reply,
 )
 from pybmap.constants import OP_GET, OP_SETGET, OP_START, OP_STATUS, OP_RESULT, OP_ERROR
 from pybmap.types import BmapResponse
@@ -145,3 +145,20 @@ class TestEncodeModeName:
         result = encode_mode_name("Caf\u00e9")
         assert len(result) == 32
         assert result[:5] == "Caf\u00e9".encode("utf-8")
+
+
+class TestFindReply:
+    """Replies are matched to requests, not taken in arrival order."""
+
+    REQUEST = bmap_packet(31, 3, 5, b"\x02\x00")
+
+    def test_skips_other_functions_and_processing(self):
+        data = (bmap_packet(2, 2, 3, b"\x50") + bmap_packet(31, 3, 7) +
+                bmap_packet(31, 3, 6, b"\x02"))
+        assert find_reply(data, self.REQUEST) == (31, 3, 6, b"\x02")
+
+    def test_waits_for_complete_packet(self):
+        assert find_reply(bmap_packet(31, 3, 6, b"\x02")[:-1], self.REQUEST) is None
+
+    def test_returns_errors(self):
+        assert find_reply(bmap_packet(31, 3, 4, b"\x08"), self.REQUEST).op == 4

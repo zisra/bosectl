@@ -2,7 +2,9 @@
 
 import sys
 import time
+from .constants import OP_ERROR, OP_PROCESSING, OP_RESULT
 from .errors import BmapConnectionError, BmapTimeoutError
+from .protocol import bmap_packet, find_reply, parse_all_responses
 
 RFCOMM_CHANNEL = 2  # BMAP protocol is always on RFCOMM channel 2
 
@@ -93,59 +95,56 @@ if sys.platform == "darwin":
                 if not self.device:
                     raise BmapConnectionError("Device not found: %s" % self.mac)
 
-                self.delegate = MacOsRfcommDelegate.alloc().init()
-                run_loop = NSRunLoop.currentRunLoop()
-
-                # 1. Query SDP first so macOS registers active Bluetooth services
-                self.device.performSDPQuery_(None)
-                start_sdp = time.time()
-                while time.time() - start_sdp < 1.5:
-                    run_loop.runMode_beforeDate_(NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.05))
-
-                # 2. Establish baseband connection asynchronously
-                status = self.device.openConnection_(self.delegate)
-                if status != 0:
-                    raise BmapConnectionError("Failed to issue openConnection (status %d)" % status)
-
-                # Wait up to 5 seconds for baseband connection to establish
-                start_bb = time.time()
-                while time.time() - start_bb < 5.0 and not self.delegate.baseband_event.is_set():
-                    run_loop.runMode_beforeDate_(NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.05))
-
-                if not self.delegate.baseband_connected:
-                    raise BmapConnectionError(
-                        "Failed to establish baseband connection (status %d)" % self.delegate.baseband_status
-                    )
-
-                # 3. Open RFCOMM channel directly on the requested channel ID
-                status, channel = self.device.openRFCOMMChannelSync_withChannelID_delegate_(
-                    None, self.channel_id, self.delegate
-                )
-                if status != 0:
-                    raise BmapConnectionError("Failed to open RFCOMM channel %d (status %d)" % (self.channel_id, status))
-
-                # Wait for channel open complete
-                start_ch = time.time()
-                while time.time() - start_ch < 3.0 and not self.delegate.channel_event.is_set():
-                    run_loop.runMode_beforeDate_(NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.05))
-
-                if not self.delegate.channel_connected:
-                    raise BmapConnectionError("RFCOMM channel open failed (status %d)" % self.delegate.channel_status)
-
-                self.channel = channel
-
-                # 4. Flush any startup handshake/broadcast packets
-                time.sleep(0.5)
-                while not self.delegate.received_queue.empty():
-                    try:
-                        self.delegate.received_queue.get_nowait()
-                    except Exception:
-                        break
+                # The baseband step is bounded; opening a channel to an
+                # unreachable device would block for much longer.
+                self._open_baseband()
+                try:
+                    self._open_channel()
+                except BmapConnectionError:
+                    # macOS may need to register the device's services first.
+                    self.device.performSDPQuery_(None)
+                    self._wait(lambda: False, 1.5)
+                    self._open_channel()
             except Exception as e:
                 self.close()
                 if isinstance(e, BmapConnectionError):
                     raise
                 raise BmapConnectionError("Failed to connect to %s: %s" % (self.mac, e)) from e
+
+        def _wait(self, condition, timeout):
+            """Run the run loop until condition() is true or timeout expires."""
+            run_loop = NSRunLoop.currentRunLoop()
+            deadline = time.monotonic() + timeout
+            while not condition():
+                if time.monotonic() >= deadline:
+                    return False
+                run_loop.runMode_beforeDate_(
+                    NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.01))
+            return True
+
+        def _open_baseband(self):
+            self.delegate = MacOsRfcommDelegate.alloc().init()
+            status = self.device.openConnection_(self.delegate)
+            if status != 0:
+                raise BmapConnectionError("Failed to issue openConnection (status %d)" % status)
+            self._wait(self.delegate.baseband_event.is_set, 5.0)
+            if not self.delegate.baseband_connected:
+                raise BmapConnectionError(
+                    "Failed to establish baseband connection (status %d)" % self.delegate.baseband_status
+                )
+
+        def _open_channel(self):
+            self.delegate = MacOsRfcommDelegate.alloc().init()
+            status, channel = self.device.openRFCOMMChannelSync_withChannelID_delegate_(
+                None, self.channel_id, self.delegate
+            )
+            if status != 0:
+                raise BmapConnectionError("Failed to open RFCOMM channel %d (status %d)" % (self.channel_id, status))
+            self._wait(self.delegate.channel_event.is_set, 3.0)
+            if not self.delegate.channel_connected:
+                channel.closeChannel()
+                raise BmapConnectionError("RFCOMM channel open failed (status %d)" % self.delegate.channel_status)
+            self.channel = channel
 
         def close(self):
             """Close the channel."""
@@ -163,54 +162,43 @@ if sys.platform == "darwin":
             if not self.channel:
                 raise BmapConnectionError("Not connected")
 
-            # Clear delegate queue before sending
-            while not self.delegate.received_queue.empty():
-                try:
-                    self.delegate.received_queue.get_nowait()
-                except Exception:
-                    break
+            queue, closed = self.delegate.received_queue, self.delegate.closed_event
+            # Deliver anything that arrived while idle, then discard it.
+            NSRunLoop.currentRunLoop().runMode_beforeDate_(NSDefaultRunLoopMode, NSDate.date())
+            while not queue.empty():
+                queue.get_nowait()
+            if closed.is_set():
+                raise BmapConnectionError("Connection closed by peer")
 
-            # Send
-            # writeSync:length:
             status = self.channel.writeSync_length_(packet, len(packet))
             if status != 0:
                 raise BmapConnectionError("Write failed with status %d" % status)
 
-            # Brief delay for device to process (similar to original transport)
-            time.sleep(0.2)
-
-            # Wait and receive
             data = b""
-            start_time = time.time()
-            run_loop = NSRunLoop.currentRunLoop()
-
-            # Wait for first response
-            while time.time() - start_time < self.timeout:
-                run_loop.runMode_beforeDate_(NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.01))
-
-                if not self.delegate.received_queue.empty():
-                    data += self.delegate.received_queue.get()
+            deadline = time.monotonic() + self.timeout
+            while True:
+                # Once a drain has data, 0.5 s of silence also ends it.
+                remaining = 0.5 if drain and data else deadline - time.monotonic()
+                received = self._wait(lambda: not queue.empty() or closed.is_set(), remaining)
+                while not queue.empty():
+                    data += queue.get_nowait()
+                reply = find_reply(data, packet)
+                if reply and not drain:
+                    return bmap_packet(*reply)
+                if reply and reply.op in (OP_RESULT, OP_ERROR):
+                    return data
+                if closed.is_set() or not received:
                     break
 
-                if self.delegate.closed_event.is_set():
-                    raise BmapConnectionError("Connection closed by peer")
-
-            if not data:
-                raise BmapTimeoutError("No response from device")
-
-            # Drain if requested
-            if drain:
-                drain_timeout = 0.5
-                start_drain = time.time()
-                while time.time() - start_drain < drain_timeout:
-                    run_loop.runMode_beforeDate_(NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.01))
-                    if not self.delegate.received_queue.empty():
-                        data += self.delegate.received_queue.get()
-                        start_drain = time.time()  # reset drain timeout
-                    if self.delegate.closed_event.is_set():
-                        break
-
-            return data
+            if drain and data:
+                return data
+            # Some actions (pairing, power off) may only be acknowledged.
+            for resp in parse_all_responses(data):
+                if (resp.fblock, resp.func, resp.op) == (packet[0], packet[1], OP_PROCESSING):
+                    return bmap_packet(*resp)
+            if closed.is_set():
+                raise BmapConnectionError("Connection closed by peer")
+            raise BmapTimeoutError("No response from device")
 
         def __enter__(self):
             self.connect()

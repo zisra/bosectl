@@ -1,455 +1,416 @@
+import ServiceManagement
 import SwiftUI
-
-private let accent = Color(red: 0.75, green: 0.93, blue: 0.62)
-private let surface = Color(red: 0.11, green: 0.13, blue: 0.12)
-private let canvas = Color(red: 0.065, green: 0.077, blue: 0.069)
 
 @main
 struct BoseControlApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     @StateObject private var store = HeadphoneStore(demo: CommandLine.arguments.contains("--demo"))
+    @StateObject private var volume = VolumeControl()
+    @AppStorage("showInMenuBar") private var showInMenuBar = true
 
     var body: some Scene {
-        WindowGroup("Bose Control", id: "dashboard") {
-            Dashboard(store: store)
-                .frame(minWidth: 790, minHeight: 560)
-                .preferredColorScheme(.dark)
-                .tint(accent)
+        Window("Bose Control", id: "main") {
+            MainView(store: store, volume: volume)
         }
-        .defaultSize(width: 980, height: 740)
+        .windowResizability(.contentSize)
         .commands {
             CommandMenu("Headphones") {
-                Button("Refresh Status", action: store.refresh)
+                ModeButtons(store: store)
+                Divider()
+                Button("Refresh", action: store.refresh)
                     .keyboardShortcut("r")
-                    .disabled(store.isBusy || store.demo)
+                    .disabled(store.demo)
+            }
+        }
+
+        Settings {
+            SettingsView(store: store, showInMenuBar: $showInMenuBar)
+        }
+
+        MenuBarExtra(isInserted: $showInMenuBar) {
+            MenuBarPanel(store: store, volume: volume)
+        } label: {
+            Image(nsImage: menuBarIcon(store.headphones == nil ? "speaker.wave.2.fill" : "headphones"))
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    /// Matches the size and position of the system’s Sound icon.
+    private func menuBarIcon(_ name: String) -> NSImage {
+        guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) else { return NSImage() }
+        // Symbols have more padding above than below; a point of space underneath raises them by half that.
+        let size = NSSize(width: symbol.size.width, height: symbol.size.height + 1)
+        let icon = NSImage(size: size, flipped: false) { _ in
+            symbol.draw(in: NSRect(origin: NSPoint(x: 0, y: 1), size: symbol.size))
+            return true
+        }
+        icon.isTemplate = true
+        icon.accessibilityDescription = "Bose Control"
+        return icon
+    }
+}
+
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        LoginItem.enableOnFirstLaunch()
+        // Start quietly when macOS opens the app at login.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        if event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem {
+            DispatchQueue.main.async {
+                NSApp.windows.first { $0.identifier?.rawValue == "main" }?.close()
             }
         }
     }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
-private enum Page: String, CaseIterable {
-    case listening = "Listening"
-    case equalizer = "Equalizer"
-    case device = "Device"
+private enum LoginItem {
+    static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
 
-    var icon: String {
-        switch self {
-        case .listening: "waveform"
-        case .equalizer: "slider.horizontal.3"
-        case .device: "gearshape"
+    static func set(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            NSLog("Couldn’t change the login item: %@", error.localizedDescription)
         }
+        // macOS asks for approval here if the item was turned off in System Settings.
+        if enabled && !isEnabled { SMAppService.openSystemSettingsLoginItems() }
+    }
+
+    /// Only the installed copy, so development builds don’t add themselves.
+    static func enableOnFirstLaunch() {
+        let key = "didSetUpLoginItem"
+        guard Bundle.main.bundlePath.hasPrefix("/Applications/"), !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        try? SMAppService.mainApp.register()
     }
 }
 
-private struct Dashboard: View {
+// MARK: - Main window
+
+private struct MainView: View {
     @ObservedObject var store: HeadphoneStore
-    @ViewState private var page = Page.listening
-    @ViewState private var started = false
+    @ObservedObject var volume: VolumeControl
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    header
-                    if let device = store.headphones {
-                        hero(device)
-                        if let message = store.message {
-                            Label(message, systemImage: "exclamationmark.circle")
-                                .foregroundStyle(.orange)
-                                .textSelection(.enabled)
-                        }
-                        if !device.unavailable.isEmpty {
-                            Label("Couldn’t read \(device.unavailable.joined(separator: ", ")). Use Refresh to retry.",
-                                  systemImage: "info.circle")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                        Group {
-                            switch page {
-                            case .listening: listening(device)
-                            case .equalizer:
-                                if let bands = device.eq {
-                                    Equalizer(bands: bands, update: store.update)
-                                } else {
-                                    empty("Equalizer unavailable", "This device is not reporting three EQ bands.",
-                                          icon: "slider.horizontal.3")
-                                }
-                            case .device: settings(device)
-                            }
-                        }
-                        .disabled(store.isBusy)
-                    } else {
-                        empty(store.isBusy ? "Looking for headphones" : "Connect your headphones",
-                              store.message ?? "Pair your Bose headphones in System Settings → Bluetooth.",
-                              icon: store.isBusy ? "headphones" : "bolt.horizontal.circle")
-                    }
-                }
-                .frame(maxWidth: 970, alignment: .leading)
-                .padding(28)
-                .frame(maxWidth: .infinity)
+        Form {
+            Section(volume.outputName == store.headphones?.title ? "Volume" : volume.outputName) { VolumeRow(volume: volume) }
+            if let device = store.headphones {
+                controls(device)
+            } else {
+                disconnected
             }
         }
-        .background(canvas)
-        .task {
-            guard !started else { return }
-            started = true
-            store.refresh()
+        .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 420)
+        .navigationTitle(store.headphones?.title ?? "Bose Control")
+        .navigationSubtitle(store.headphones?.battery.map { "\($0)% battery" } ?? "")
+        .toolbar {
+            SettingsLink { Label("Settings", systemImage: "gearshape") }
         }
-        .onChange(of: store.headphones?.eq != nil) { _, hasEQ in
-            if !hasEQ && page == .equalizer { page = .listening }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            store.refreshQuietly()
         }
-    }
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Image(systemName: "headphones")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 34, height: 34)
-                    .foregroundStyle(accent)
-                    .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                Text("Bose Control").font(.headline)
-            }
-            .padding(.bottom, 23)
-            ForEach(Page.allCases, id: \.self) { item in
-                if item != .equalizer || store.headphones?.eq != nil {
-                    Button {
-                        page = item
-                    } label: {
-                        Label(item.rawValue, systemImage: item.icon)
-                            .font(.system(size: 13, weight: page == item ? .semibold : .medium))
-                            .foregroundStyle(page == item ? accent : .secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(11)
-                            .background(page == item ? accent.opacity(0.11) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 9))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(page == item ? .isSelected : [])
-                }
-            }
-            Spacer()
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(store.headphones != nil ? accent : Color.secondary)
-                    .frame(width: 7, height: 7)
-                Text(store.demo ? "Demo device" : store.headphones != nil ? "Device available" : "No device")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(18)
-        .frame(width: 190)
-        .background(surface.opacity(0.7))
-    }
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            Text(page.rawValue)
-                .font(.system(size: 28, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer()
-            if store.isBusy {
-                ProgressView().controlSize(.small).accessibilityLabel("Communicating with headphones")
-            }
-            Button(action: store.refresh) {
-                Label("Refresh", systemImage: "arrow.clockwise")
-            }
-            .controlSize(.large)
-            .disabled(store.isBusy || store.demo)
-        }
-    }
-
-    private func hero(_ device: Headphones) -> some View {
-        HStack(spacing: 20) {
-            VStack(alignment: .leading, spacing: 11) {
-                Text(device.title)
-                    .font(.system(size: 31, weight: .semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                if device.model != device.title {
-                    Text(device.model).font(.subheadline).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 10) {
-                    if let battery = device.battery {
-                        badge("\(battery)%", icon: battery < 20 ? "battery.25percent" : "battery.75percent")
-                            .accessibilityLabel("Battery \(battery) percent")
-                    }
-                    if let mode = device.activeMode {
-                        badge(mode, icon: "waveform")
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-            ZStack {
-                ForEach([88.0, 114, 140], id: \.self) { size in
-                    Circle().strokeBorder(accent.opacity(0.13), lineWidth: 1)
-                        .frame(width: size, height: size)
-                }
-                Image(systemName: "headphones")
-                    .font(.system(size: 53, weight: .light))
-                    .foregroundStyle(accent)
-            }
-            .frame(width: 154)
-            .accessibilityHidden(true)
-        }
-        .padding(.vertical, 18)
-        .padding(.horizontal, 24)
-        .frame(minHeight: 175)
-        .background(
-            LinearGradient(colors: [surface, Color(red: 0.16, green: 0.22, blue: 0.15)],
-                           startPoint: .leading, endPoint: .trailing),
-            in: RoundedRectangle(cornerRadius: 21)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 21).strokeBorder(accent.opacity(0.15))
-        }
-    }
-
-    private func badge(_ title: String, icon: String) -> some View {
-        Label(title, systemImage: icon)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(accent)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(accent.opacity(0.10), in: Capsule())
     }
 
     @ViewBuilder
-    private func listening(_ device: Headphones) -> some View {
-        if let profiles = device.profiles {
-            Panel("Listening modes") {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
-                    ForEach(profiles) { mode in
-                        let selected = mode.id == device.mode
-                        Button {
-                            store.update("mode", .text(mode.command))
-                        } label: {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Image(systemName: mode.icon).font(.system(size: 17))
-                                Text(mode.name).font(.subheadline.weight(.semibold))
-                            }
-                            .foregroundStyle(selected ? accent : .primary)
-                            .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
-                            .background(selected ? accent.opacity(0.12) : .white.opacity(0.045),
-                                        in: RoundedRectangle(cornerRadius: 11))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 11)
-                                    .strokeBorder(selected ? accent.opacity(0.45) : .white.opacity(0.07))
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(selected)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
-                }
-            }
+    private func controls(_ device: Headphones) -> some View {
+        if let message = store.message {
+            Label(message, systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.secondary)
+        } else if !device.unavailable.isEmpty {
+            Label("Couldn’t read: \(device.unavailable.formatted()).", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.secondary)
+        }
+        if let modes = device.profiles {
+            Section { ModePicker(modes: modes, selection: device.mode, store: store) }
         }
         if let audio = device.audio {
-            Panel("Noise control") {
-                NoiseSlider(level: audio.cncLevel) { store.update("noise", .number($0)) }
-                    .disabled(!audio.ancToggle || audio.windBlock)
+            noiseControl(audio)
+        }
+        if let anr = device.anr {
+            Section {
+                NoiseReductionPicker(current: anr, store: store)
+            }
+        }
+        if let bands = device.eq {
+            equalizer(bands)
+        }
+    }
+
+    private func noiseControl(_ audio: AudioSettings) -> some View {
+        Section {
+            SettingToggle(title: "Noise Cancellation", control: "anc", value: audio.ancToggle, store: store)
+            // The headphones count up towards transparency; show strength instead.
+            LevelSlider(title: "Strength", value: 10 - audio.cncLevel, range: 0...10) {
+                store.update("noise", .number(10 - $0))
+            }
+            .disabled(!audio.ancToggle || audio.windBlock)
+            SettingToggle(title: "Wind Block", control: "wind", value: audio.windBlock, store: store)
+            OptionPicker(title: "Immersive Audio", control: "spatial",
+                         current: AudioSettings.spatialValues.indices.contains(audio.spatial)
+                             ? AudioSettings.spatialValues[audio.spatial] : "",
+                         store: store, options: [("Off", "off"), ("Still", "room"), ("Motion", "head")])
+                .pickerStyle(.segmented)
+        }
+    }
+
+    private func equalizer(_ bands: [EQBand]) -> some View {
+        Section {
+            ForEach(Array(bands.enumerated()), id: \.element.id) { index, band in
+                LevelSlider(title: band.name, value: band.value, range: band.minimum...max(band.minimum, band.maximum),
+                            signed: true) { value in
+                    var values = bands.map(\.value)
+                    values[index] = value
+                    store.update("eq", .bands(values))
+                }
+            }
+        } header: {
+            HStack {
+                Text("Equalizer")
+                Spacer()
+                Button("Reset") { store.update("eq", .bands(bands.map { _ in 0 })) }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                    .opacity(bands.allSatisfy { $0.value == 0 } ? 0 : 1)
+                    .disabled(bands.allSatisfy { $0.value == 0 })
+            }
+        }
+    }
+
+    private var disconnected: some View {
+        Section {
+            LabeledContent {
+                if store.isConnecting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("Connect", action: store.refresh)
+                }
+            } label: {
+                Text(store.isConnecting ? "Looking for headphones…" : "No Bose headphones connected")
+                if let message = store.message, !store.isConnecting { Text(message) }
+            }
+        }
+    }
+}
+
+/// Round buttons like the ones Control Center uses for AirPods.
+private struct ModePicker: View {
+    let modes: [ListeningMode]
+    let selection: Int?
+    let store: HeadphoneStore
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .top), count: 4), spacing: 14) {
+            ForEach(modes) { mode in
+                let selected = mode.id == selection
+                Button {
+                    if !selected { store.update("mode", .number(mode.id)) }
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: mode.symbol)
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+                            .frame(width: 44, height: 44)
+                            .background(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary), in: Circle())
+                        Text(mode.name)
+                            .font(.callout)
+                            .foregroundStyle(selected ? .primary : .secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.vertical, 6)
+        .animation(.easeOut(duration: 0.15), value: selection)
+    }
+}
+
+// MARK: - Settings and menus
+
+private struct SettingsView: View {
+    @ObservedObject var store: HeadphoneStore
+    @Binding var showInMenuBar: Bool
+
+    var body: some View {
+        Form {
+            if let device = store.headphones {
+                Section {
+                    if let sidetone = device.sidetone {
+                        OptionPicker(title: "Hear Your Voice on Calls", control: "sidetone", current: sidetone,
+                                     store: store, options: [
+                            ("Off", "off"), ("Low", "low"), ("Medium", "medium"), ("High", "high"),
+                        ])
+                    }
+                    SettingToggle(title: "Connect to Two Devices at Once", control: "multipoint",
+                                  value: device.multipoint, store: store)
+                    SettingToggle(title: "Pause When Taken Off", control: "autoPause",
+                                  value: device.autoPause, store: store)
+                    SettingToggle(title: "Answer Calls Automatically", control: "autoAnswer",
+                                  value: device.autoAnswer, store: store)
+                    SettingToggle(title: "Voice Prompts", control: "prompts", value: device.prompts, store: store)
+                }
+                Section {
+                    LabeledContent("Model", value: device.model)
+                    if let firmware = device.firmware, !firmware.isEmpty {
+                        LabeledContent("Firmware", value: firmware).textSelection(.enabled)
+                    }
+                }
+            }
+            Section {
+                Toggle("Open at Login", isOn: Binding(get: { LoginItem.isEnabled }, set: {
+                    LoginItem.set($0)
+                    store.objectWillChange.send()  // Show the status macOS reports.
+                }))
+                Toggle("Show in Menu Bar", isOn: $showInMenuBar)
+            }
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 420)
+    }
+}
+
+private struct MenuBarPanel: View {
+    @ObservedObject var store: HeadphoneStore
+    @ObservedObject var volume: VolumeControl
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // One heading is enough when the sound is playing on the headphones.
+            let isOutput = volume.outputName == store.headphones?.title
+            heading(volume.outputName, battery: isOutput ? store.headphones?.battery : nil)
+            VolumeRow(volume: volume, isEditable: false)
+            if let device = store.headphones {
                 Divider()
-                toggle("Noise cancellation", audio.ancToggle, control: "anc")
-                toggle("Wind block", audio.windBlock, control: "wind")
-            }
-            Panel("Immersive audio") {
-                optionPicker("Immersive audio", current: ["off", "room", "head"][safe: audio.spatial] ?? "",
-                             options: [("Off", "off"), ("Still", "room"), ("Motion", "head")], control: "spatial")
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-            }
-        } else if let anr = device.anr {
-            Panel("Noise cancellation") {
-                optionPicker("Noise cancellation", current: anr,
-                             options: [("Off", "off"), ("Low", "low"), ("Wind", "wind"), ("High", "high")],
-                             control: "anr")
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func settings(_ device: Headphones) -> some View {
-        Panel("Headphones") {
-            LabeledContent("Model", value: device.model)
-            if let firmware = device.firmware, !firmware.isEmpty {
-                LabeledContent("Firmware", value: firmware)
-            }
-        }
-        .padding(.bottom, 12)
-        Panel("Preferences") {
-            if let sidetone = device.sidetone {
-                optionPicker("Sidetone", current: sidetone,
-                             options: [("Off", "off"), ("Low", "low"), ("Medium", "medium"), ("High", "high")],
-                             control: "sidetone")
-            }
-            toggle("Multipoint", device.multipoint, control: "multipoint")
-            toggle("Auto-pause", device.autoPause, control: "autoPause")
-            toggle("Auto-answer calls", device.autoAnswer, control: "autoAnswer")
-            toggle("Voice prompts", device.prompts, control: "prompts")
-        }
-    }
-
-    private func optionPicker(_ title: String, current: String, options: [(String, String)],
-                              control: String) -> some View {
-        Picker(title, selection: Binding(get: { current }, set: { store.update(control, .text($0)) })) {
-            if !options.contains(where: { $0.1 == current }) {
-                Text("Unknown").tag(current)
-            }
-            ForEach(options, id: \.1) { label, value in
-                Text(label).tag(value)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func toggle(_ title: String, _ value: Bool?, control: String) -> some View {
-        if let value {
-            Toggle(title, isOn: Binding(get: { value }, set: { store.update(control, .toggle($0)) }))
-                .toggleStyle(.switch)
-        }
-    }
-
-    private func empty(_ title: String, _ description: String, icon: String) -> some View {
-        ContentUnavailableView(title, systemImage: icon, description: Text(description))
-            .frame(maxWidth: .infinity, minHeight: 280)
-            .background(surface, in: RoundedRectangle(cornerRadius: 18))
-    }
-}
-
-private struct Panel<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: Content
-
-    init(_ title: String, @ViewBuilder content: () -> Content) {
-        self.title = title
-        self.content = content()
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-            content
-        }
-        .padding(19)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.07)) }
-    }
-}
-
-private struct NoiseSlider: View {
-    let level: Int
-    let update: (Int) -> Void
-    @ViewState private var draft: Double?
-
-    var body: some View {
-        let strength = 10 - min(10, max(0, level))
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("Cancellation strength").font(.subheadline)
-                Spacer()
-                Text("\(Int(draft ?? Double(strength)))/10")
-                    .monospacedDigit()
-                    .foregroundStyle(accent)
-                if let draft, Int(draft) != strength {
-                    Button("Apply") {
-                        update(10 - Int(draft))
-                        self.draft = nil
-                    }
-                    .buttonStyle(.borderedProminent)
+                if !isOutput { heading(device.title, battery: device.battery) }
+                if let modes = device.profiles {
+                    ModePicker(modes: modes, selection: device.mode, store: store)
                 }
-            }
-            Slider(value: Binding(get: { draft ?? Double(strength) }, set: { draft = $0 }),
-                   in: 0...10, step: 1) {
-                Text("Cancellation strength")
-            }
-            .labelsHidden()
-            .accessibilityValue("\(Int(draft ?? Double(strength))) of 10")
-            HStack {
-                Text("More surroundings")
-                Spacer()
-                Text("More cancellation")
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        .onChange(of: level) { _, _ in draft = nil }
-    }
-}
-
-private struct Equalizer: View {
-    let bands: [EQBand]
-    let update: (String, SettingValue) -> Void
-    @ViewState private var draft: [Int: Int] = [:]
-
-    private var values: [Int] { bands.map { draft[$0.id] ?? $0.value } }
-
-    var body: some View {
-        Panel("Three-band equalizer") {
-            ForEach(bands) { band in
-                let value = draft[band.id] ?? band.value
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        Text(band.name.capitalized).font(.subheadline.weight(.medium))
-                        Spacer()
-                        Text(value > 0 ? "+\(value)" : "\(value)")
-                            .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(accent)
-                    }
-                    if band.minimum < band.maximum {
-                        Slider(value: Binding(
-                            get: { Double(value) },
-                            set: { draft[band.id] = Int($0) }
-                        ), in: Double(band.minimum)...Double(band.maximum), step: 1) {
-                            Text(band.name.capitalized)
-                        }
-                        .labelsHidden()
-                    }
-                }
-                .padding(.vertical, 4)
+                if let anr = device.anr { NoiseReductionPicker(current: anr, store: store).labelsHidden() }
             }
             Divider()
             HStack {
-                Button("Flat") {
-                    draft = Dictionary(uniqueKeysWithValues: bands.map { ($0.id, max($0.minimum, min(0, $0.maximum))) })
+                Button("Open Bose Control") {
+                    openWindow(id: "main")
+                    NSApp.activate()
                 }
                 Spacer()
-                Button("Apply EQ") {
-                    update("eq", .bands(values))
-                    draft = [:]
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(values == bands.map(\.value))
+                Button("Quit") { NSApp.terminate(nil) }
+                    .keyboardShortcut("q")
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(14)
+        .frame(width: 310)
+        .onAppear(perform: store.refreshQuietly)
+    }
+
+    private func heading(_ title: String, battery: Int?) -> some View {
+        HStack {
+            Text(title).font(.headline).lineLimit(1)
+            Spacer()
+            if let battery {
+                Label("\(battery)%", systemImage: battery <= 20 ? "battery.25percent" : "battery.100percent")
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Battery \(battery)%")
             }
         }
-        .onChange(of: bands.map(\.value)) { _, _ in draft = [:] }
     }
 }
 
-private extension Array {
-    subscript(safe index: Index) -> Element? {
-        indices.contains(index) ? self[index] : nil
+/// Menu items for switching modes, with a checkmark on the current one.
+private struct ModeButtons: View {
+    @ObservedObject var store: HeadphoneStore
+
+    var body: some View {
+        ForEach(Array((store.headphones?.profiles ?? []).enumerated()), id: \.element.id) { index, mode in
+            Toggle(mode.name, isOn: Binding(
+                get: { store.headphones?.mode == mode.id },
+                set: { if $0 { store.update("mode", .number(mode.id)) } }
+            ))
+            .keyboardShortcut(index < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(index + 1)"))) : nil)
+        }
     }
 }
 
-// Use SwiftUI's State storage directly to support SDKs with and without the State macro.
-@propertyWrapper
-private struct ViewState<Value>: DynamicProperty {
-    private var storage: State<Value>
+// MARK: - Controls
 
-    init(wrappedValue: Value) {
-        storage = State(wrappedValue: wrappedValue)
+private struct SettingToggle: View {
+    let title: String
+    let control: String
+    let value: Bool?
+    let store: HeadphoneStore
+
+    var body: some View {
+        if let value {
+            Toggle(title, isOn: Binding(get: { value }, set: { store.update(control, .toggle($0)) }))
+        }
     }
+}
 
-    var wrappedValue: Value {
-        get { storage.wrappedValue }
-        nonmutating set { storage.wrappedValue = newValue }
+private struct OptionPicker: View {
+    let title: String
+    let control: String
+    let current: String
+    let store: HeadphoneStore
+    let options: [(label: String, value: String)]
+
+    var body: some View {
+        Picker(title, selection: Binding(get: { current }, set: { store.update(control, .text($0)) })) {
+            ForEach(options, id: \.value) { Text($0.label).tag($0.value) }
+        }
+    }
+}
+
+/// QC35 models have fixed noise cancellation levels instead of modes.
+private struct NoiseReductionPicker: View {
+    let current: String
+    let store: HeadphoneStore
+
+    var body: some View {
+        OptionPicker(title: "Noise Cancellation", control: "anr", current: current, store: store, options: [
+            ("Off", "off"), ("Low", "low"), ("Wind", "wind"), ("High", "high"),
+        ])
+        .pickerStyle(.segmented)
+    }
+}
+
+private struct LevelSlider: View {
+    let title: String
+    let value: Int
+    let range: ClosedRange<Int>
+    var signed = false
+    let update: (Int) -> Void
+
+    var body: some View {
+        let text = signed && value > 0 ? "+\(value)" : "\(value)"
+        LabeledContent(title) {
+            HStack {
+                // Rounding here instead of using `step` avoids a row of tick marks.
+                Slider(value: Binding(
+                    get: { Double(value) },
+                    set: { if Int($0.rounded()) != value { update(Int($0.rounded())) } }
+                ), in: Double(range.lowerBound)...Double(range.upperBound)) { Text(title) }
+                    .labelsHidden()
+                    .accessibilityValue(text)
+                Text(text)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, alignment: .trailing)
+                    .accessibilityHidden(true)
+            }
+            .frame(width: 240)
+        }
     }
 }

@@ -21,7 +21,7 @@ mkdir -p "$contents/MacOS" "$contents/Resources" build/swift-module-cache
 target="$(uname -m)-apple-macosx14.0"
 xcrun swiftc -parse-as-library -O -target "$target" \
     -module-cache-path "$repo/build/swift-module-cache" \
-    macos/Headphones.swift macos/BoseControl.swift -o "$contents/MacOS/BoseControl"
+    macos/Headphones.swift macos/Volume.swift macos/BoseControl.swift -o "$contents/MacOS/BoseControl"
 
 cp macos/Info.plist "$contents/Info.plist"
 plutil -insert BoseControlPython -string "$python" "$contents/Info.plist"
@@ -34,7 +34,7 @@ from pathlib import Path
 shutil.copytree("python/pybmap", Path(sys.argv[1]) / "pybmap",
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 PYTHON
-PYTHONDONTWRITEBYTECODE=1 "$python" "$contents/Resources/bridge.py" '{"check":true}' |
+PYTHONDONTWRITEBYTECODE=1 "$python" "$contents/Resources/bridge.py" --check |
     "$python" -c 'import json, sys; sys.exit(0 if json.load(sys.stdin).get("ready") else 1)'
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

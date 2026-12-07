@@ -5,7 +5,7 @@
         rust-test rust-build rust-publish \
         cpp-test cpp-build \
         integration \
-        artifacts release macos-app
+        artifacts release macos-app macos-install macos-test
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -91,8 +91,23 @@ lint: python-lint ## Lint all languages
 ARCH := $(shell uname -m)
 DIST = dist
 
+macos-test: python-setup ## Run tests for the macOS app's Bluetooth bridge
+	cd macos && ../$(PYTHON) -B -m unittest test_bridge
+
 macos-app: ## Build the native macOS application
 	bash macos/build.sh
+
+# Moves the app instead of copying it, so macOS doesn't list it twice.
+LSREGISTER = /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+macos-install: macos-app ## Build the macOS application and install it in /Applications
+	-osascript -e 'if application id "org.bosectl.BoseControl" is running then quit application id "org.bosectl.BoseControl"'
+	@sleep 1
+	rm -rf /Applications/BoseControl.app
+	ditto $(DIST)/BoseControl.app /Applications/BoseControl.app
+	-$(LSREGISTER) -u "$(CURDIR)/$(DIST)/BoseControl.app"
+	rm -rf $(DIST)/BoseControl.app
+	open /Applications/BoseControl.app
 
 artifacts: rust-build cpp-build ## Build release binaries with checksums
 	@mkdir -p $(DIST)

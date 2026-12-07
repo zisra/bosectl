@@ -145,22 +145,26 @@ cd bosectl
 ### Native macOS app
 
 Bose Control is a SwiftUI app for macOS 14 and later. It uses the same
-Bluetooth backend as the Python CLI. The dashboard shows battery and the
-active listening mode. Controls follow the connected model, with noise
-control, immersive audio, custom mode selection, and three-band EQ on
+Bluetooth backend as the Python CLI. Controls follow the connected model,
+with listening modes, noise control, immersive audio, and three-band EQ on
 QuietComfort Ultra Headphones (2nd Gen), and noise reduction on QC35 and QC35 II.
+The menu bar panel switches modes and sets the volume in 1% steps for any
+output, with or without Bose headphones. Modes also have shortcuts (⌘1–⌘4). Sidetone,
+multipoint, and other device preferences are in Settings (⌘,).
 
 With Xcode or the macOS command line tools and Python 3 installed, run:
 
 ```bash
 make python-setup
-make macos-app
-open dist/BoseControl.app
+make macos-install
 ```
 
+This installs the app in `/Applications` and opens it. Use `make macos-app` to only
+build it in `dist/`.
+
 Pair and connect your headphones in System Settings → Bluetooth. Allow
-Bluetooth access if macOS prompts, then use Refresh in the app. The app
-uses the local Python environment selected at build time. Set
+Bluetooth access if macOS prompts. The app detects headphones as they connect
+and disconnect. Once in `/Applications`, it opens at login unless turned off in Settings. It uses the local Python environment selected at build time. Set
 `BOSECTL_PYTHON` to the path of another Python interpreter with PyObjC and
 IOBluetooth installed to use that interpreter.
 

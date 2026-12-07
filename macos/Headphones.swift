@@ -1,16 +1,16 @@
-import Foundation
+import CoreAudio
 import SwiftUI
 
 struct ListeningMode: Codable, Identifiable {
     let id: Int
     let name: String
-    let command: String
+    let icon: String
 
-    var icon: String {
-        switch command {
-        case "quiet": "waveform.slash"
+    var symbol: String {
+        switch icon {
+        case "quiet": "moon.fill"
         case "aware": "ear"
-        case "immersion": "waveform"
+        case "immersion": "person.wave.2.fill"
         case "cinema": "film"
         default: "slider.horizontal.3"
         }
@@ -22,6 +22,8 @@ struct AudioSettings: Codable {
     var spatial: Int
     var windBlock: Bool
     var ancToggle: Bool
+
+    static let spatialValues = ["off", "room", "head"]
 
     enum CodingKeys: String, CodingKey {
         case cncLevel = "cnc_level", spatial, windBlock = "wind_block", ancToggle = "anc_toggle"
@@ -54,16 +56,38 @@ struct Headphones: Codable {
     var unavailable: [String]
 
     var title: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? model }
-    var activeMode: String? { profiles?.first { $0.id == mode }?.name ?? anr?.capitalized }
+
+    /// The state the headphones will have once `change` is applied.
+    func applying(_ change: Change) -> Headphones {
+        var copy = self
+        switch (change.control, change.value) {
+        case ("mode", .number(let value)): copy.mode = value
+        case ("anr", .text(let value)): copy.anr = value
+        case ("noise", .number(let value)): copy.audio?.cncLevel = value
+        case ("spatial", .text(let value)):
+            copy.audio?.spatial = AudioSettings.spatialValues.firstIndex(of: value) ?? 0
+        case ("wind", .toggle(let value)): copy.audio?.windBlock = value
+        case ("anc", .toggle(let value)): copy.audio?.ancToggle = value
+        case ("eq", .bands(let values)):
+            for (index, value) in values.enumerated() { copy.eq?[index].value = value }
+        case ("sidetone", .text(let value)): copy.sidetone = value
+        case ("multipoint", .toggle(let value)): copy.multipoint = value
+        case ("autoPause", .toggle(let value)): copy.autoPause = value
+        case ("autoAnswer", .toggle(let value)): copy.autoAnswer = value
+        case ("prompts", .toggle(let value)): copy.prompts = value
+        default: break
+        }
+        return copy
+    }
 
     static let demo = Headphones(
-        model: "Bose QuietComfort Ultra (2nd Gen)", name: "QuietComfort Ultra",
+        model: "Bose QC Ultra Headphones 2", name: "QC Ultra Headphones",
         firmware: "8.2.20", battery: 78,
         profiles: [
-            .init(id: 0, name: "Quiet", command: "quiet"),
-            .init(id: 1, name: "Aware", command: "aware"),
-            .init(id: 2, name: "Immersion", command: "immersion"),
-            .init(id: 3, name: "Cinema", command: "cinema"),
+            .init(id: 0, name: "Quiet", icon: "quiet"),
+            .init(id: 1, name: "Aware", icon: "aware"),
+            .init(id: 2, name: "Immersion", icon: "immersion"),
+            .init(id: 3, name: "Cinema", icon: "cinema"),
         ], mode: 0, audio: .init(cncLevel: 2, spatial: 0, windBlock: false, ancToggle: true),
         eq: [
             .init(id: 0, name: "Bass", minimum: -10, maximum: 10, value: 3),
@@ -88,20 +112,24 @@ enum SettingValue: Encodable, Sendable {
     }
 }
 
+struct Change: Sendable {
+    let control: String
+    let value: SettingValue
+}
+
 private struct BridgeRequest: Encodable, Sendable {
-    var address: String?
-    var deviceType: String?
     var control: String?
     var value: SettingValue?
-    var previous: Headphones?
+    var quick: Bool?
+    var among: [String]?
 }
 
 private struct BridgeReply: Decodable, Sendable {
     var snapshot: Headphones?
     var address: String?
-    var deviceType: String?
     var warning: String?
     var error: String?
+    var notFound: Bool?
 }
 
 private struct BridgeError: LocalizedError {
@@ -109,112 +137,236 @@ private struct BridgeError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-private func runBridge(_ request: BridgeRequest) throws -> BridgeReply {
-    let bundle = Bundle.main
-    guard let python = bundle.object(forInfoDictionaryKey: "BoseControlPython") as? String,
-          FileManager.default.isExecutableFile(atPath: python),
-          let script = bundle.url(forResource: "bridge", withExtension: "py") else {
-        throw BridgeError(message: "The Python environment is missing. Rebuild Bose Control from the repository.")
-    }
-    let process = Process()
-    let output = Pipe()
-    process.executableURL = URL(fileURLWithPath: python)
-    process.arguments = ["-B", "-E", script.path, String(decoding: try JSONEncoder().encode(request), as: UTF8.self)]
-    process.standardInput = FileHandle.nullDevice
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    try process.run()
+/// Talks to bridge.py, which stays running so each change costs one Bluetooth round trip.
+private final class Bridge: @unchecked Sendable {
+    // All mutable state is confined to this queue.
+    private let queue = DispatchQueue(label: "org.bosectl.bridge", qos: .userInitiated)
+    private var process: Process?
+    private var input = Pipe()
+    private var output = Pipe()
 
-    // A failed OS-level Bluetooth call can outlive the backend's own timeouts.
-    let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: timeout)
-    defer { timeout.cancel() }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else {
-        let reason = process.terminationReason == .uncaughtSignal
-            ? "The Bluetooth helper stopped. Check Bluetooth permission in System Settings and try again."
-            : "The Bluetooth helper could not start. Rebuild Bose Control to check its Python dependencies."
-        throw BridgeError(message: reason)
+    init() {
+        signal(SIGPIPE, SIG_IGN)  // Report a helper that has exited as an error instead of quitting.
     }
-    return try JSONDecoder().decode(BridgeReply.self, from: data)
+
+    func send(_ request: BridgeRequest) async throws -> BridgeReply {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result { try self.exchange(request) }) }
+        }
+    }
+
+    private func exchange(_ request: BridgeRequest) throws -> BridgeReply {
+        let process = try runningProcess()
+        // A failed OS-level Bluetooth call can outlive the backend's own timeouts.
+        let timeout = DispatchWorkItem { process.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: timeout)
+        defer { timeout.cancel() }
+
+        do {
+            try input.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(request) + [0x0A])
+            var line = Data()
+            while line.last != 0x0A {
+                let chunk = output.fileHandleForReading.availableData
+                if chunk.isEmpty { throw CocoaError(.fileReadUnknown) }
+                line += chunk
+            }
+            return try JSONDecoder().decode(BridgeReply.self, from: line)
+        } catch {
+            process.terminate()
+            self.process = nil
+            throw BridgeError(message: "The Bluetooth helper stopped. Check that Bose Control is allowed in "
+                              + "System Settings → Privacy & Security → Bluetooth.")
+        }
+    }
+
+    private func runningProcess() throws -> Process {
+        if let process, process.isRunning { return process }
+        guard let python = Bundle.main.object(forInfoDictionaryKey: "BoseControlPython") as? String,
+              FileManager.default.isExecutableFile(atPath: python),
+              let script = Bundle.main.url(forResource: "bridge", withExtension: "py") else {
+            throw BridgeError(message: "The Python environment is missing. Rebuild Bose Control from the repository.")
+        }
+        let process = Process()
+        input = Pipe()
+        output = Pipe()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-B", "-E", script.path]
+        process.standardInput = input  // Closes when the app quits, which ends the helper.
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        self.process = process
+        return process
+    }
+}
+
+/// Watches which Bluetooth audio devices are connected to this Mac.
+/// IOBluetoothDevice.isConnected() is not reliable on recent macOS versions.
+private enum BluetoothAudio {
+    private static let system = AudioObjectID(kAudioObjectSystemObject)
+
+    private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        .init(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    /// Bluetooth addresses, formatted like "00-11-22-33-44-55".
+    static func connected() -> Set<String> {
+        var property = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr else { return [] }
+        var devices = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &property, 0, nil, &size, &devices) == noErr else { return [] }
+        devices = Array(devices.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+
+        return Set(devices.compactMap { device in
+            var transport: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            var property = address(kAudioDevicePropertyTransportType)
+            guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &transport) == noErr,
+                  [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(transport)
+            else { return nil }
+            var uid: Unmanaged<CFString>?
+            size = UInt32(MemoryLayout.size(ofValue: uid))
+            property = address(kAudioDevicePropertyDeviceUID)
+            guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &uid) == noErr else { return nil }
+            // The UID is the address followed by ":input" or ":output".
+            return (uid?.takeRetainedValue() as String?)?.prefix { $0 != ":" }.lowercased()
+        })
+    }
+
+    static func onChange(_ handler: @escaping @MainActor () -> Void) {
+        var property = address(kAudioHardwarePropertyDevices)
+        AudioObjectAddPropertyListenerBlock(system, &property, .main) { _, _ in
+            MainActor.assumeIsolated(handler)
+        }
+    }
 }
 
 @MainActor
 final class HeadphoneStore: ObservableObject {
+    /// What the controls show: the last state read, plus changes still on their way.
     @Published private(set) var headphones: Headphones?
-    @Published private(set) var isBusy = false
+    @Published private(set) var isConnecting = false
     @Published private(set) var message: String?
     let demo: Bool
 
+    /// `connect` may reach for paired headphones that aren’t connected to this Mac;
+    /// the others only talk to devices that already are.
+    private enum Refresh { case quick, full, connect }
+
+    private let bridge = Bridge()
+    private var confirmed: Headphones?
+    private var pending: [Change] = []
+    private var pendingRefresh: Refresh?
+    private var isRunning = false
     private var address: String?
-    private var deviceType: String?
+    private var connected: Set<String> = []
 
     init(demo: Bool) {
         self.demo = demo
-        headphones = demo ? .demo : nil
+        if demo {
+            headphones = .demo
+            return
+        }
+        connected = BluetoothAudio.connected()
+        if !connected.isEmpty { detect() }
+        BluetoothAudio.onChange { [weak self] in self?.devicesChanged() }
+        Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: .seconds(60))
+                guard let self else { return }
+                self.refreshQuietly()
+            }
+        }
     }
 
+    /// Reads everything, connecting to the headphones if needed.
     func refresh() {
-        perform(.init(address: address, deviceType: deviceType))
+        guard !demo else { return }
+        pendingRefresh = .connect
+        run()
+    }
+
+    /// Looks for supported headphones among the connected devices.
+    private func detect() {
+        if pendingRefresh != .connect { pendingRefresh = .full }
+        run()
+    }
+
+    /// Picks up battery level and changes made on the headphones, without
+    /// pulling them back if they have left for another device.
+    func refreshQuietly() {
+        guard !demo, pendingRefresh == nil, confirmed != nil,
+              let address, connected.contains(address) else { return }
+        pendingRefresh = .quick
+        run()
     }
 
     func update(_ control: String, _ value: SettingValue) {
-        guard let headphones, !isBusy else { return }
-        if demo {
-            updateDemo(control, value)
-        } else {
-            perform(.init(address: address, deviceType: deviceType, control: control,
-                          value: value, previous: headphones))
+        guard let current = headphones else { return }
+        let change = Change(control: control, value: value)
+        headphones = current.applying(change)
+        guard !demo else { return }
+        // Only the latest value matters while a slider is moving.
+        if let last = pending.last, last.control == control { pending.removeLast() }
+        pending.append(change)
+        run()
+    }
+
+    private func devicesChanged() {
+        let previous = connected
+        connected = BluetoothAudio.connected()
+        if let address, previous.contains(address), !connected.contains(address) {
+            disconnect(message: nil)
+        } else if confirmed == nil, !connected.subtracting(previous).isEmpty {
+            detect()
         }
     }
 
-    private func perform(_ request: BridgeRequest) {
-        guard !demo, !isBusy else { return }
-        isBusy = true
-        message = nil
+    private func disconnect(message: String?) {
+        confirmed = nil
+        headphones = nil
+        address = nil
+        pending = []
+        self.message = message
+    }
+
+    /// Sends queued work one request at a time, changes first.
+    private func run() {
+        guard !isRunning else { return }
+        isRunning = true
         Task {
-            defer { isBusy = false }
-            do {
-                let reply = try await Task.detached(priority: .userInitiated) { try runBridge(request) }.value
-                guard let snapshot = reply.snapshot else {
-                    throw BridgeError(message: reply.error ?? "The headphones returned no status.")
+            while let request = nextRequest() {
+                isConnecting = confirmed == nil
+                do {
+                    let reply = try await bridge.send(request)
+                    if reply.notFound == true, request.among != nil {
+                        disconnect(message: nil)  // Other audio devices are not a problem to report.
+                        continue
+                    }
+                    guard let snapshot = reply.snapshot else {
+                        throw BridgeError(message: reply.error ?? "The headphones returned no status.")
+                    }
+                    confirmed = snapshot
+                    address = reply.address?.lowercased().replacingOccurrences(of: ":", with: "-")
+                    headphones = pending.reduce(snapshot) { $0.applying($1) }
+                    if request.quick == nil || reply.warning != nil { message = reply.warning }
+                } catch {
+                    disconnect(message: error.localizedDescription)
                 }
-                headphones = snapshot
-                address = reply.address
-                deviceType = reply.deviceType
-                message = reply.warning
-            } catch {
-                headphones = nil
-                address = nil
-                deviceType = nil
-                message = error.localizedDescription
             }
+            isConnecting = false
+            isRunning = false
         }
     }
 
-    private func updateDemo(_ control: String, _ value: SettingValue) {
-        guard var device = headphones else { return }
-        switch (control, value) {
-        case ("mode", .text(let value)): device.mode = device.profiles?.first { $0.command == value }?.id
-        case ("anr", .text(let value)): device.anr = value
-        case ("noise", .number(let value)): device.audio?.cncLevel = value
-        case ("spatial", .text(let value)): device.audio?.spatial = ["off", "room", "head"].firstIndex(of: value) ?? 0
-        case ("wind", .toggle(let value)): device.audio?.windBlock = value
-        case ("anc", .toggle(let value)): device.audio?.ancToggle = value
-        case ("eq", .bands(let values)):
-            device.eq = device.eq?.map { band in
-                var band = band
-                band.value = values[band.id]
-                return band
-            }
-        case ("sidetone", .text(let value)): device.sidetone = value
-        case ("multipoint", .toggle(let value)): device.multipoint = value
-        case ("autoPause", .toggle(let value)): device.autoPause = value
-        case ("autoAnswer", .toggle(let value)): device.autoAnswer = value
-        case ("prompts", .toggle(let value)): device.prompts = value
-        default: return
+    private func nextRequest() -> BridgeRequest? {
+        if !pending.isEmpty {
+            let change = pending.removeFirst()
+            return .init(control: change.control, value: change.value, among: address.map { [$0] })
         }
-        headphones = device
+        guard let refresh = pendingRefresh else { return nil }
+        pendingRefresh = nil
+        return .init(quick: refresh == .quick ? true : nil, among: refresh == .connect ? nil : Array(connected))
     }
 }

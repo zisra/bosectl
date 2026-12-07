@@ -186,6 +186,28 @@ class TestErrorHandling:
         assert exc_info.value.error_code == 8
 
 
+class TestWrites:
+    def make(self, *responses):
+        transport = MockTransport()
+        for response in responses:
+            transport.add_response(*response)
+        return BmapConnection(transport, qc_ultra2)
+
+    def test_mode_error_is_not_read_as_a_mode(self):
+        with pytest.raises(BmapDeviceError):
+            self.make((31, 3, OP_ERROR, bytes([8]))).mode_idx()
+
+    def test_eq_error_is_raised(self):
+        with pytest.raises(BmapDeviceError):
+            self.make((1, 7, OP_ERROR, bytes([8]))).set_eq(1, 0, 0)
+
+    def test_prompts_preserve_unknown_language(self):
+        dev = self.make((1, 3, OP_STATUS, bytes([0x20 | 30])))
+        dev._setget = lambda name, payload: setattr(self, "sent", payload)
+        dev.set_prompts(False)
+        assert self.sent == bytes([30])
+
+
 class TestUnknownDevice:
     def test_get_device_unknown(self):
         from pybmap.devices import get_device

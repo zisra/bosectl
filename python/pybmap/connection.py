@@ -148,7 +148,9 @@ class BmapConnection:
         fblock, func = feat["addr"]
         resp = self._transport.send_recv(bmap_packet(fblock, func, OP_GET))
         parsed = parse_response(resp)
-        if parsed:
+        if parsed and parsed.op == OP_ERROR:
+            self._raise_error(parsed)
+        if parsed and parsed.payload:
             return parsed.payload[0]
         return None
 
@@ -264,18 +266,20 @@ class BmapConnection:
         """Switch to a mode by name (preset or custom profile).
 
         Args:
-            name: Mode name (e.g. "quiet", "aware", or a custom profile name).
+            name: Mode name (e.g. "quiet", "aware", or a custom profile name),
+                or a mode index.
             announce: If True, play voice prompt when switching.
         """
         preset = self._device.PRESET_MODES
-        name_lower = name.lower()
-        if name_lower in preset:
-            idx = preset[name_lower]["idx"]
+        if isinstance(name, int):
+            idx = name
+        elif name.lower() in preset:
+            idx = preset[name.lower()]["idx"]
         else:
             modes = self.modes()
             found = None
             for mode_idx, config in modes.items():
-                if config.name.lower() == name_lower:
+                if config.name.lower() == name.lower():
                     found = mode_idx
                     break
             if found is None:
@@ -318,14 +322,11 @@ class BmapConnection:
         """Set 3-band equalizer (-10 to +10 each)."""
         feat = self._feature("eq")
         builder = feat.get("builder")
-        fblock, func = feat["addr"]
+        if any(not -10 <= val <= 10 for val in (bass, mid, treble)):
+            raise ValueError("EQ value must be -10 to +10")
         for band_id, val in enumerate([bass, mid, treble]):
-            if not -10 <= val <= 10:
-                raise ValueError("EQ value must be -10 to +10")
             payload = builder(val, band_id) if builder else bytes([val & 0xFF, band_id])
-            self._transport.send_recv(
-                bmap_packet(fblock, func, OP_SETGET, payload)
-            )
+            self._setget("eq", payload)
 
     def set_spatial(self, mode):
         """Set spatial audio mode ("off", "room", or "head")."""
@@ -385,13 +386,7 @@ class BmapConnection:
 
     def set_prompts(self, enabled):
         """Toggle voice prompts. Preserves current language setting."""
-        current_enabled, lang_name = self.prompts()
-        # Recover language ID from name
-        lang_id = 0
-        for lid, lname in VOICE_LANGUAGES.items():
-            if lname == lang_name:
-                lang_id = lid
-                break
+        _, lang_id = self._get("voice_prompts")
         feat = self._feature("voice_prompts")
         builder = feat.get("builder")
         self._setget("voice_prompts", builder(enabled, lang_id))

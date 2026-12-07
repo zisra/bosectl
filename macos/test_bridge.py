@@ -1,8 +1,9 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
-from bridge import apply_and_read, read_device, update_device
-from pybmap.errors import BmapTimeoutError
+from bridge import Session, apply_and_read, read_device, update_device
+from pybmap.errors import BmapConnectionError, BmapNotFoundError, BmapTimeoutError
 
 
 class Headphones:
@@ -76,6 +77,40 @@ class BridgeTests(unittest.TestCase):
     def test_unsupported_control_is_rejected_before_write(self):
         with self.assertRaisesRegex(ValueError, "unavailable"):
             update_device(Headphones(), "eq", [0, 0, 0])
+
+    def test_dropped_connection_is_reopened_once(self):
+        stale, fresh = Headphones(), Headphones()
+        stale.close = mock.Mock()
+        stale.battery = mock.Mock(side_effect=BmapConnectionError("closed"))
+        session = Session()
+        session.device = stale
+        with mock.patch("bridge.pybmap.find_bmap_device", return_value=("mac", "qc35")), \
+                mock.patch("bridge.pybmap.connect", return_value=fresh) as connect:
+            self.assertEqual(session.handle({})["snapshot"]["battery"], 74)
+        stale.close.assert_called_once()
+        connect.assert_called_once()
+
+    def test_only_listed_devices_are_contacted(self):
+        with mock.patch("bridge.pybmap.find_bmap_device", return_value=(None, None)) as find, \
+                mock.patch("bridge.pybmap.connect") as connect:
+            with self.assertRaises(BmapNotFoundError):
+                Session().handle({"among": ["other-earbuds"]})
+        find.assert_called_once_with(["other-earbuds"])
+        connect.assert_not_called()
+
+    def test_lost_connection_is_not_reported_as_missing_settings(self):
+        device = Headphones()
+        device.anr = mock.Mock(side_effect=BmapConnectionError("closed"))
+        with self.assertRaises(BmapConnectionError):
+            read_device(device)
+
+    def test_quick_refresh_skips_rarely_changing_settings(self):
+        session = Session()
+        session.device = Headphones()
+        session.handle({})
+        session.device.sidetone = lambda: self.fail("read sidetone during quick refresh")
+        session.device.level = "low"
+        self.assertEqual(session.handle({"quick": True})["snapshot"]["anr"], "low")
 
 
 if __name__ == "__main__":
