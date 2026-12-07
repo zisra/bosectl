@@ -246,6 +246,8 @@ private enum BluetoothAudio {
 
 @MainActor
 final class HeadphoneStore: ObservableObject {
+    static let shared = HeadphoneStore(demo: CommandLine.arguments.contains("--demo"))
+
     /// What the controls show: the last state read, plus changes still on their way.
     @Published private(set) var headphones: Headphones?
     @Published private(set) var isConnecting = false
@@ -261,6 +263,7 @@ final class HeadphoneStore: ObservableObject {
     private var pending: [Change] = []
     private var pendingRefresh: Refresh?
     private var isRunning = false
+    private var waitingLink: (url: URL, expires: Date)?
     /// Formatted like `VolumeControl.outputAddress`.
     private(set) var address: String?
     private var connected: Set<String> = []
@@ -316,6 +319,32 @@ final class HeadphoneStore: ObservableObject {
         run()
     }
 
+    /// Handles bosecontrol://mode/<name> and bosecontrol://noise-cancellation/toggle.
+    /// Any app or website can open these, so they must stay harmless: no volume, no settings.
+    func open(_ url: URL) {
+        guard let headphones else {
+            // The link may have launched the app, so give the headphones time to connect.
+            waitingLink = (url, Date(timeIntervalSinceNow: 10))
+            return
+        }
+        let name = url.lastPathComponent.lowercased()
+        switch url.host()?.lowercased() {
+        case "mode":
+            if let mode = headphones.profiles?.first(where: { $0.name.lowercased() == name }), mode.id != headphones.mode {
+                update("mode", .number(mode.id))
+            }
+        case "noise-cancellation" where name == "toggle":
+            if let audio = headphones.audio { update("anc", .toggle(!audio.ancToggle)) }
+        default: break
+        }
+    }
+
+    private func openWaitingLink() {
+        guard let link = waitingLink, headphones != nil else { return }
+        waitingLink = nil
+        if link.expires > Date() { open(link.url) }
+    }
+
     private func devicesChanged() {
         let previous = connected
         connected = BluetoothAudio.connected()
@@ -354,6 +383,7 @@ final class HeadphoneStore: ObservableObject {
                     address = reply.address?.lowercased().replacingOccurrences(of: ":", with: "-")
                     headphones = pending.reduce(snapshot) { $0.applying($1) }
                     if request.quick == nil || reply.warning != nil { message = reply.warning }
+                    openWaitingLink()
                 } catch {
                     disconnect(message: error.localizedDescription)
                 }

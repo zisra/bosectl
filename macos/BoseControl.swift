@@ -4,7 +4,7 @@ import SwiftUI
 @main
 struct BoseControlApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
-    @StateObject private var store = HeadphoneStore(demo: CommandLine.arguments.contains("--demo"))
+    @StateObject private var store = HeadphoneStore.shared
     @StateObject private var volume = VolumeControl()
     @AppStorage("showInMenuBar") private var showInMenuBar = true
 
@@ -13,6 +13,7 @@ struct BoseControlApp: App {
             MainView(store: store, volume: volume)
         }
         .windowResizability(.contentSize)
+        .handlesExternalEvents(matching: [])  // Links act in the background; see AppDelegate.
         .commands {
             CommandMenu("Headphones") {
                 ModeButtons(store: store)
@@ -30,53 +31,63 @@ struct BoseControlApp: App {
         MenuBarExtra(isInserted: $showInMenuBar) {
             MenuBarPanel(store: store, volume: volume)
         } label: {
-            Image(nsImage: menuBarIcon(store.headphones == nil ? "speaker.wave.2.fill" : "headphones"))
+            MenuBarIcon(store: store, volume: volume)
         }
         .menuBarExtraStyle(.window)
-    }
-
-    /// Matches the size and position of the system’s Sound icon.
-    private func menuBarIcon(_ name: String) -> NSImage {
-        guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) else { return NSImage() }
-        // Symbols have more padding above than below; a point of space underneath raises them by half that.
-        let size = NSSize(width: symbol.size.width, height: symbol.size.height + 1)
-        let icon = NSImage(size: size, flipped: false) { _ in
-            symbol.draw(in: NSRect(origin: NSPoint(x: 0, y: 1), size: symbol.size))
-            return true
-        }
-        icon.isTemplate = true
-        icon.accessibilityDescription = "Bose Control"
-        return icon
     }
 }
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         LoginItem.enableOnFirstLaunch()
+        for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowsChanged), name: name, object: nil)
+        }
+        // At login or when launched by a link, show only the menu bar icon.
         let event = NSAppleEventManager.shared().currentAppleEvent
-        if event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem {
-            startInBackground()
+        let isLogin = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if isLogin || event?.eventID == AEEventID(kAEGetURL) {
+            NSApp.windows.first { $0.identifier?.rawValue == "main" }?.close()
+            updateDockIcon()
         }
     }
 
-    /// At login, show only the menu bar icon until a window is opened.
-    private func startInBackground() {
-        NSApp.windows.first { $0.identifier?.rawValue == "main" }?.close()
-        // Without the menu bar icon, the Dock is the only way to reach the app.
-        guard UserDefaults.standard.object(forKey: "showInMenuBar") as? Bool ?? true else { return }
-        NSApp.setActivationPolicy(.accessory)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(windowOpened), name: NSWindow.didBecomeKeyNotification, object: nil)
+    func application(_ application: NSApplication, open urls: [URL]) {
+        urls.forEach(HeadphoneStore.shared.open)
     }
 
-    @objc private func windowOpened(_ notification: Notification) {
-        // The menu bar panel has no title bar.
-        guard (notification.object as? NSWindow)?.styleMask.contains(.titled) == true else { return }
+    /// Opening the app again, from Raycast or Finder for example, brings back the window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         NSApp.setActivationPolicy(.regular)
+        return true
+    }
+
+    @objc private func windowsChanged(_ notification: Notification) {
+        // A closing window still counts as visible until this notification is over.
+        DispatchQueue.main.async { self.updateDockIcon() }
+    }
+
+    /// Shows the Dock icon only while a window is open, or when there is no menu bar icon
+    /// to reach the app with.
+    private func updateDockIcon() {
+        // The menu bar panel has no title bar.
+        let hasWindow = NSApp.windows.contains {
+            $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized)
+        }
+        let showInMenuBar = UserDefaults.standard.object(forKey: "showInMenuBar") as? Bool ?? true
+        let policy: NSApplication.ActivationPolicy = hasWindow || !showInMenuBar ? .regular : .accessory
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
+/// Opens a window in front of other apps, with the Dock icon that goes with it.
+@MainActor
+private func bringForward(_ openWindow: () -> Void) {
+    NSApp.setActivationPolicy(.regular)
+    openWindow()
+    NSApp.activate()
 }
 
 private enum LoginItem {
@@ -298,6 +309,101 @@ private struct SettingsView: View {
     }
 }
 
+private struct MenuBarIcon: View {
+    @ObservedObject var store: HeadphoneStore
+    let volume: VolumeControl
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Image(nsImage: menuBarIcon(store.headphones == nil ? "speaker.wave.2.fill" : "headphones"))
+            .onAppear { RightClickMenu.shared.install(items: menuItems) }
+    }
+
+    private func menuItems() -> [NSMenuItem] {
+        var items: [NSMenuItem] = []
+        if let audio = store.headphones?.audio {
+            items.append(ActionItem("Noise Cancellation", isOn: audio.ancToggle) {
+                store.update("anc", .toggle(!audio.ancToggle))
+            })
+        }
+        if volume.percent != nil {
+            items.append(ActionItem("Mute", isOn: volume.isMuted, action: volume.toggleMute))
+        }
+        if store.headphones == nil {
+            items.append(ActionItem("Connect Headphones", action: store.refresh))
+        }
+        return items + [
+            .separator(),
+            ActionItem("Open Bose Control") {
+                bringForward { openWindow(id: "main") }
+            },
+            ActionItem("Settings…", key: ",") {
+                bringForward { openSettings() }
+            },
+            .separator(),
+            ActionItem("Quit Bose Control", key: "q") { NSApp.terminate(nil) },
+        ]
+    }
+
+    /// Matches the size and position of the system’s Sound icon.
+    private func menuBarIcon(_ name: String) -> NSImage {
+        guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .regular)) else { return NSImage() }
+        // Symbols have more padding above than below; a point of space underneath raises them by half that.
+        let size = NSSize(width: symbol.size.width, height: symbol.size.height + 1)
+        let icon = NSImage(size: size, flipped: false) { _ in
+            symbol.draw(in: NSRect(origin: NSPoint(x: 0, y: 1), size: symbol.size))
+            return true
+        }
+        icon.isTemplate = true
+        icon.accessibilityDescription = "Bose Control"
+        return icon
+    }
+}
+
+/// Shows a menu when the menu bar icon is right-clicked or Control-clicked.
+/// MenuBarExtra has no support for this, so it watches for clicks on the icon’s window.
+@MainActor
+private final class RightClickMenu {
+    static let shared = RightClickMenu()
+    private var items: () -> [NSMenuItem] = { [] }
+    private var monitor: Any?
+
+    func install(items: @escaping () -> [NSMenuItem]) {
+        self.items = items
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
+            guard event.type == .rightMouseDown || event.modifierFlags.contains(.control),
+                  let window = event.window, window.className.contains("StatusBar") else { return event }
+            self?.show(below: window)
+            return nil
+        }
+    }
+
+    private func show(below window: NSWindow) {
+        let menu = NSMenu()
+        menu.items = items()
+        menu.popUp(positioning: nil, at: NSPoint(x: window.frame.minX, y: window.frame.minY - 4), in: nil)
+    }
+}
+
+private final class ActionItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(_ title: String, key: String = "", isOn: Bool = false, action: @escaping () -> Void) {
+        handler = action
+        super.init(title: title, action: #selector(run), keyEquivalent: key)
+        target = self
+        state = isOn ? .on : .off
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    @objc private func run() { handler() }
+}
+
 private struct MenuBarPanel: View {
     @ObservedObject var store: HeadphoneStore
     @ObservedObject var volume: VolumeControl
@@ -320,8 +426,7 @@ private struct MenuBarPanel: View {
             Divider()
             HStack {
                 Button("Open Bose Control") {
-                    openWindow(id: "main")
-                    NSApp.activate()
+                    bringForward { openWindow(id: "main") }
                 }
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
