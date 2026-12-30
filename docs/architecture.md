@@ -328,9 +328,10 @@ without any authentication.
 
 ## Device Catalog
 
-The catalog module (`catalog.py` / `catalog.rs` / `catalog.h`) is the
-single source of truth for all known Bose BMAP devices. It's sourced from
-Bose's firmware manifest at `downloads.bose.com/lookup.xml`.
+[The Python catalog](../python/pybmap/catalog.py) maps product IDs to device
+configs. Run `make catalog` after editing it and include the generated tables
+in the same change. Rust and C++ compile those tables directly. Neither build
+needs Python. `make conformance` checks that the tables are current.
 
 ```mermaid
 graph TD

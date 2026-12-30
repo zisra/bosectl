@@ -108,6 +108,7 @@ fn error_line(error: &BmapError) -> String {
         BmapError::Unsupported(_) => "err unsupported".into(),
         BmapError::InvalidArg(_) => "err invalid-arg".into(),
         BmapError::Device { code, .. } => format!("err device-error {}", code),
+        BmapError::UncodedDevice(_) => "err device-error -".into(),
         BmapError::Auth(_) => "err device-error 5".into(),
         BmapError::Timeout(_) => "err timeout".into(),
         BmapError::Desync(_) => "err desync".into(),

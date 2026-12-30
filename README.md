@@ -170,12 +170,41 @@ Bose Control is a SwiftUI app for macOS 14 and later. It uses the same
 Bluetooth backend as the Python CLI. Controls follow the connected model,
 with listening modes, noise control, immersive audio, and three-band EQ on
 QuietComfort Ultra Headphones (2nd Gen), and noise reduction on QC35 and QC35 II.
-The menu bar panel switches modes and sets the volume in 1% steps for any
-output, with or without Bose headphones. With the panel open, ↑ and ↓ move
-the volume by one step of the headphones' own scale, or by 1% on other outputs. Modes also have shortcuts (⌘1–⌘4).
+The menu bar panel switches modes and sets the volume for any output. With the
+panel open, ↑ and ↓ move by one audible step on supported headphones and by
+1% on other outputs. Modes also have shortcuts (⌘1–⌘4).
 Right-click the menu bar icon for quick actions, such as turning the
 headphones off, and for Settings and Quit. Sidetone,
 multipoint, and other device preferences are in Settings (⌘,).
+
+QuietComfort Ultra Headphones (2nd Gen) have 31 volume levels and play 1% to
+6% equally loud. On macOS 14.4 or later, **Finer Volume Steps** in Settings
+fills those gaps by turning down the sound on the Mac. It needs permission to
+record system audio. Nothing is saved or sent. Processing adds some delay, so
+the app skips it at levels that need no adjustment, on other outputs and when
+a call switches the headphones to a lower sample rate.
+
+Bose Control stays out of the Dock while **Show in Menu Bar** is on. This
+also applies when you open Settings or the main window. Turning the menu bar
+icon off restores the Dock icon so you can still reach the app.
+
+Vorssaint 3.4.7 groups menu bar apps under **Other / System audio**. When
+that group is muted, Bose Control uses the headphones’ own volume levels
+and shows a notice in the menu bar panel. Finer steps resume when you quit
+Vorssaint or unmute the group. Bose Control reads the mixer settings without
+changing them and keeps Vorssaint’s output out of its audio tap.
+
+**Settings → Advanced → Volume Limit** caps the Mac’s volume setting for
+recognized Bose headphones while the app runs. It defaults to Off at 100%. The limit also applies to the
+Mac’s volume keys. An external volume change can take effect briefly before
+the app corrects it.
+
+Open **Settings → Audio Diagnostics** to check the output, route, sample rate,
+hardware levels, software gain and buffer sizes. Processing buffer time covers
+one callback. It excludes Bluetooth transmission and headphone processing.
+Bose Control requests 64 frames on its private audio device. The driver can
+choose a larger buffer. A volume change fades over at most 48 samples, even
+when the driver requires a longer buffer.
 
 With Xcode or the macOS command line tools and Python 3 installed, run:
 

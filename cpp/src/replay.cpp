@@ -73,10 +73,7 @@ private:
         write_line(std::string(word) + " " + to_hex(packet));
         std::string line;
         if (!std::getline(std::cin, line)) throw reply_line("err other stdin closed mid-call");
-        // The C++ library has no timeout error type: RfcommTransport throws a
-        // plain std::runtime_error("No response: ..."), so this does the same,
-        // and the call reports `err other` until the library gains one (#56).
-        if (line == "timeout") throw std::runtime_error("No response: timeout from the conformance runner");
+        if (line == "timeout") throw timeout_error("Timed out waiting for a response");
         if (line == "recv") return {};
         if (line.rfind("recv ", 0) == 0) return from_hex(line.substr(5));
         throw reply_line("err other expected recv or timeout, got " + line);
@@ -173,10 +170,10 @@ std::string call(BmapConnection& dev, const std::string& method, const Args& arg
         return "err unsupported";
     } catch (const desync_error&) {
         return "err desync";
+    } catch (const timeout_error&) {
+        return "err timeout";
     } catch (const device_error& e) {
-        // check_error() passes an ERROR frame's code; every other
-        // device_error (an empty or unparseable reply) leaves it at 0.
-        return "err device-error " + std::to_string(e.code());
+        return e.has_code() ? "err device-error " + std::to_string(e.code()) : "err device-error -";
     } catch (const std::invalid_argument&) {
         return "err invalid-arg";
     } catch (const std::exception& e) {

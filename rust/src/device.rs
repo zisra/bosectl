@@ -243,7 +243,14 @@ pub fn parse_sidetone(payload: &[u8]) -> &'static str {
             1 => "high",
             2 => "medium",
             3 => "low",
-            _ => "unknown",
+            mode => {
+                // Keep the borrowed return type. Only allocate a label the first
+                // time an unknown byte appears, with at most 252 possible labels.
+                use std::sync::OnceLock;
+                const EMPTY: OnceLock<String> = OnceLock::new();
+                static LABELS: [OnceLock<String>; 252] = [EMPTY; 252];
+                LABELS[(mode - 4) as usize].get_or_init(|| format!("unknown({mode})"))
+            }
         }
     } else {
         "off"

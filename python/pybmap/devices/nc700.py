@@ -28,6 +28,7 @@ from . import parsers
 from ..constants import ACTION_MODES
 
 RFCOMM_CHANNEL = 8
+SUPPORTS_ANC_TOGGLE = False
 
 INIT_PACKET = None
 

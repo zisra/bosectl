@@ -12,6 +12,7 @@ from .qc_ultra2 import (
     PRESET_MODES,
     RFCOMM_CHANNEL,
     STATUS_OFFSETS,
+    SUPPORTS_ANC_TOGGLE,
 )
 
 

@@ -5,7 +5,7 @@ import SwiftUI
 struct BoseControlApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     @StateObject private var store = HeadphoneStore.shared
-    @StateObject private var volume = VolumeControl()
+    @StateObject private var volume = VolumeControl(store: .shared)
     @AppStorage("showInMenuBar") private var showInMenuBar = true
 
     var body: some Scene {
@@ -25,7 +25,7 @@ struct BoseControlApp: App {
         }
 
         Settings {
-            SettingsView(store: store, showInMenuBar: $showInMenuBar)
+            SettingsView(store: store, volume: volume, showInMenuBar: $showInMenuBar)
         }
 
         MenuBarExtra(isInserted: $showInMenuBar) {
@@ -37,22 +37,22 @@ struct BoseControlApp: App {
     }
 }
 
+@MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         LoginItem.enableOnFirstLaunch()
-        for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(windowsChanged), name: name, object: nil)
-        }
+        updateDockIcon()
+        NotificationCenter.default.addObserver(self, selector: #selector(updateDockIcon),
+                                               name: UserDefaults.didChangeNotification, object: UserDefaults.standard)
         // Sent by macos/raycast/turn-off.sh.
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(turnOffRequested), name: .init("org.bosectl.BoseControl.turnOff"),
             object: nil, suspensionBehavior: .deliverImmediately)
-        // At login or when launched by a link, show only the menu bar icon.
+        // A background launch leaves the dashboard closed.
         let event = NSAppleEventManager.shared().currentAppleEvent
         let isLogin = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
-        if isLogin || event?.eventID == AEEventID(kAEGetURL) {
+        if isLogin || event?.eventID == AEEventID(kAEGetURL) || CommandLine.arguments.contains("--menu-bar-only") {
             NSApp.windows.first { $0.identifier?.rawValue == "main" }?.close()
-            updateDockIcon()
         }
     }
 
@@ -62,36 +62,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         urls.forEach(HeadphoneStore.shared.open)
     }
 
-    /// Opening the app again, from Raycast or Finder for example, brings back the window.
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        NSApp.setActivationPolicy(.regular)
-        return true
-    }
-
-    @objc private func windowsChanged(_ notification: Notification) {
-        // A closing window still counts as visible until this notification is over.
-        DispatchQueue.main.async { self.updateDockIcon() }
-    }
-
-    /// Shows the Dock icon only while a window is open, or when there is no menu bar icon
-    /// to reach the app with.
-    private func updateDockIcon() {
-        // The menu bar panel has no title bar.
-        let hasWindow = NSApp.windows.contains {
-            $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized)
-        }
+    /// Keep a way to reopen the app if the menu bar icon is disabled.
+    @objc private func updateDockIcon() {
         let showInMenuBar = UserDefaults.standard.object(forKey: "showInMenuBar") as? Bool ?? true
-        let policy: NSApplication.ActivationPolicy = hasWindow || !showInMenuBar ? .regular : .accessory
+        let policy: NSApplication.ActivationPolicy = showInMenuBar ? .accessory : .regular
         if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
-/// Opens a window in front of other apps, with the Dock icon that goes with it.
+/// Bring the requested window forward without changing the app’s activation policy.
 @MainActor
 private func bringForward(_ openWindow: () -> Void) {
-    NSApp.setActivationPolicy(.regular)
     openWindow()
     NSApp.activate()
 }
@@ -264,20 +247,11 @@ private struct ModePicker: View {
     }
 }
 
-private extension HeadphoneStore {
-    /// Whether the Mac’s sound is playing on these headphones.
-    func isOutput(of volume: VolumeControl) -> Bool { headphones != nil && address == volume.outputAddress }
-
-    /// The headphones’ own number of steps, or nil for other outputs.
-    func volumeSteps(of volume: VolumeControl) -> Int? {
-        isOutput(of: volume) ? headphones?.volumeSteps.flatMap { $0 > 0 ? $0 : nil } : nil
-    }
-}
-
 // MARK: - Settings and menus
 
 private struct SettingsView: View {
     @ObservedObject var store: HeadphoneStore
+    @ObservedObject var volume: VolumeControl
     @Binding var showInMenuBar: Bool
 
     var body: some View {
@@ -305,6 +279,54 @@ private struct SettingsView: View {
                     }
                 }
             }
+            if #available(macOS 14.4, *), volume.headphoneSteps != nil || (store.headphones?.volumeSteps ?? 0) > 0 {
+                Section("Headphone Volume") {
+                    Toggle(isOn: $volume.isFine) {
+                        Text("Finer Volume Steps")
+                        Text("Fills the gaps between hardware levels. macOS requires system audio access. "
+                             + "Nothing is saved or sent.")
+                    }
+                    if volume.isFine, let issue = volume.diagnostics.issue {
+                        Label {
+                            switch issue {
+                            case .mutedGroup:
+                                Text("Vorssaint has Other / System audio muted. Bose Control uses the headphones’ own levels until you unmute that group or quit Vorssaint.")
+                            case .mixer:
+                                Text("Only Vorssaint is playing. Finer steps resume when another app plays audio.")
+                            case .permission:
+                                Text("No sound is reaching Bose Control. Check System Settings → Privacy & Security "
+                                     + "→ Screen & System Audio Recording, then reopen the app.")
+                            case .unavailable:
+                                Text("Finer steps stopped. Turn them off and on to retry.")
+                            }
+                        } icon: {
+                            Image(systemName: issue == .mixer || issue == .mutedGroup ? "info.circle" : "exclamationmark.triangle")
+                        }
+                        .font(.callout)
+                    }
+                }
+            }
+            Section {
+                DisclosureGroup("Audio Diagnostics") {
+                    LabeledContent("Output", value: volume.outputName)
+                    LabeledContent("Route", value: volume.diagnostics.route.rawValue)
+                    if volume.sampleRate > 0 {
+                        LabeledContent("Sample rate", value: "\(Int(volume.sampleRate)) Hz")
+                        if volume.deviceFrames > 0 {
+                            LabeledContent("Device buffer", value: buffer(Int(volume.deviceFrames)))
+                        }
+                        if volume.diagnostics.frames > 0 {
+                            LabeledContent("Processing buffer", value: buffer(volume.diagnostics.frames))
+                        }
+                    }
+                    LabeledContent("Software gain", value: String(format: "%.2f dB", 20 * log10(volume.diagnostics.gain)))
+                    if let steps = volume.headphoneSteps {
+                        LabeledContent("Hardware levels", value: String(steps))
+                    }
+                    Text("Buffer times cover one block of samples. Bluetooth and headphone processing add delay.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
             Section {
                 Toggle("Open at Login", isOn: Binding(get: { LoginItem.isEnabled }, set: {
                     LoginItem.set($0)
@@ -312,11 +334,32 @@ private struct SettingsView: View {
                 }))
                 Toggle("Show in Menu Bar", isOn: $showInMenuBar)
             }
+            Section {
+                DisclosureGroup("Advanced") {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text("Volume Limit")
+                            Slider(value: Binding(get: { Double(volume.maximum) }, set: {
+                                let value = Int($0.rounded())
+                                if value != volume.maximum { volume.maximum = value }
+                            }), in: 1...100) { Text("Volume Limit") }
+                                .labelsHidden()
+                                .accessibilityValue(volume.maximum == 100 ? "Off" : "\(volume.maximum)%")
+                            Text(volume.maximum == 100 ? "Off" : "\(volume.maximum)%")
+                                .monospacedDigit().frame(width: 38, alignment: .trailing)
+                        }
+                        Text("Caps the Mac’s volume on recognized Bose headphones while Bose Control runs.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
-        .scrollDisabled(true)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(width: 420)
+        .frame(width: 450, height: 565)
+    }
+
+    private func buffer(_ frames: Int) -> String {
+        String(format: "%d frames · %.1f ms", frames, Double(frames) * 1000 / volume.sampleRate)
     }
 }
 
@@ -429,6 +472,10 @@ private struct MenuBarPanel: View {
             let isOutput = store.isOutput(of: volume)
             heading(volume.outputName, battery: isOutput ? store.headphones?.battery : nil)
             VolumeRow(volume: volume, isEditable: false)
+            if volume.diagnostics.issue == .mutedGroup {
+                Text("Finer steps paused by Vorssaint")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if let device = store.headphones {
                 Divider()
                 if !isOutput { heading(device.title, battery: device.battery) }
@@ -450,9 +497,7 @@ private struct MenuBarPanel: View {
         }
         .padding(14)
         .frame(width: 310)
-        .background(VolumeKeys(steps: store.volumeSteps(of: volume)) { up in
-            volume.step(up: up, steps: store.volumeSteps(of: volume))
-        })
+        .background(VolumeKeys(steps: volume.coarseSteps, step: volume.step))
         .onAppear(perform: store.refreshQuietly)
     }
 

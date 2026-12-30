@@ -14,12 +14,21 @@ namespace bmap {
 /// Mirrors BmapDeviceError (Python) and BmapError::Device (Rust).
 class device_error : public std::runtime_error {
 public:
-    explicit device_error(const std::string& message, uint8_t code = 0)
-        : std::runtime_error(message), code_(code) {}
+    explicit device_error(const std::string& message) : std::runtime_error(message) {}
+    device_error(const std::string& message, uint8_t code)
+        : std::runtime_error(message), code_(code), has_code_(true) {}
+    bool has_code() const noexcept { return has_code_; }
     uint8_t code() const noexcept { return code_; }
 
 private:
-    uint8_t code_;
+    uint8_t code_ = 0;
+    bool has_code_ = false;
+};
+
+/// The transport deadline expired before a reply arrived.
+class timeout_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 /// The connected device does not have the requested feature.

@@ -122,3 +122,12 @@ class TestCatalogIntegrity:
 
     def test_vid_constant(self):
         assert BOSE_USB_VID == 0x05A7
+
+
+def test_all_supported_product_ids_resolve_to_their_catalog_config():
+    from pybmap.catalog import supported_devices
+    from pybmap.devices import detect_device_type, get_device
+
+    for device in supported_devices():
+        assert detect_device_type(device.product_id) == device.config
+        assert get_device(device.config) is not None

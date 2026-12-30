@@ -29,8 +29,12 @@
     </array>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LSUIElement</key>
+    <true/>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Bose Control turns down what your Mac plays to add volume steps between your headphones’ own. Nothing is saved or sent.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Bose Control uses Bluetooth to read and change settings on your paired headphones.</string>
 </dict>

@@ -667,3 +667,12 @@ class TestStrayFrames:
         mock_dev._transport.responses[(1, 7)] = bytes([0, 5, OP_STATUS, 1, 0x34])
         with pytest.raises(BmapDesyncError):
             mock_dev.status()
+
+
+def test_qc45_refuses_anc_before_reading_mode():
+    from pybmap.errors import BmapUnsupportedError
+
+    transport = MockTransport()
+    with pytest.raises(BmapUnsupportedError):
+        BmapConnection(transport, qc45).set_anc(False)
+    assert not transport.sent

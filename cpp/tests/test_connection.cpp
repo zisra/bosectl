@@ -839,3 +839,14 @@ TEST(probe_sends_no_notifications_for_other_devices) {
         }
     }
 }
+
+TEST(eq_rejects_bad_last_band_before_any_write) {
+    auto raw = new MockTransport();
+    BmapConnection dev(std::unique_ptr<Transport>(raw), qc_ultra2());
+    ASSERT_TRUE(throws_with<std::invalid_argument>([&]{ dev.set_eq(-10, 10, -11); }));
+    ASSERT_TRUE(raw->sent.empty());
+}
+
+TEST(sidetone_preserves_unknown_mode) {
+    ASSERT_EQ(parse_sidetone({1, 7, 15}), "unknown(7)");
+}

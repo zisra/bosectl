@@ -1,4 +1,5 @@
 import AudioToolbox
+import Combine
 import SwiftUI
 
 /// Volume of whichever output the Mac is using, headphones or not.
@@ -11,6 +12,38 @@ final class VolumeControl: ObservableObject {
     /// Bluetooth address like "00-11-22-33-44-55"; other outputs have some other identifier.
     private(set) var outputAddress = ""
 
+    /// How many levels the Bose headphones in use have, or nil for any other output.
+    @Published private(set) var headphoneSteps: Int?
+    /// Whether to fill the gaps between the headphones’ levels by turning the sound down on the Mac.
+    @Published var isFine = UserDefaults.standard.bool(forKey: "fineVolume") {
+        didSet {
+            UserDefaults.standard.set(isFine, forKey: "fineVolume")
+            updateSoftwareVolume()
+        }
+    }
+
+    @Published private(set) var diagnostics = AudioDiagnostics()
+    @Published private(set) var sampleRate: Double = 0
+    @Published private(set) var deviceFrames: UInt32 = 0
+    @Published var maximum = (UserDefaults.standard.object(forKey: "volumeLimit") as? Int)
+        .map { min(100, max(1, $0)) } ?? 100 {
+        didSet {
+            UserDefaults.standard.set(maximum, forKey: "volumeLimit")
+            lastRejectedVolume = nil
+            reload()
+        }
+    }
+
+    private var lastRejectedVolume: Float?
+    private var outputUID = ""
+    private var scalar: Float?
+    private var lastGain: Float?
+    private var lastOutput: AudioObjectID?
+    private var lastRate: Double = 0
+
+    private let store: HeadphoneStore
+    private var headphonesObserver: AnyCancellable?
+    private var softwareVolume: Any?  // A SoftwareVolume, which needs macOS 14.4.
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var listener: AudioObjectPropertyListenerBlock?
 
@@ -20,41 +53,136 @@ final class VolumeControl: ObservableObject {
         mElement: kAudioObjectPropertyElementMain)
     private static let volume = output(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
     private static let mute = output(kAudioDevicePropertyMute)
+    private static let bufferSize = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyBufferFrameSize, mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    private static let sampleRate = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
 
     private static func output(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         .init(mSelector: selector, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
     }
 
-    init() {
+    init(store: HeadphoneStore) {
+        self.store = store
         var property = Self.defaultOutput
         AudioObjectAddPropertyListenerBlock(Self.system, &property, .main) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.outputChanged() }
         }
         outputChanged()
+        headphonesObserver = store.$headphones.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.reload(headphonesChanged: true) }
+        }
+    }
+
+    static func limited(_ value: Int, maximum: Int, isHeadphone: Bool) -> Int {
+        min(isHeadphone ? maximum : 100, max(0, value))
     }
 
     func set(_ value: Int) {
         guard percent != nil else { return }
-        let value = min(100, max(0, value))
-        if isMuted && value > 0 { setMuted(false) }
-        if write(Self.volume, Float32(value) / 100) { percent = value }
+        let value = Self.limited(value, maximum: maximum, isHeadphone: headphoneSteps != nil)
+        let requested = Float(value) / 100
+        if write(Self.volume, requested) {
+            percent = value
+            scalar = requested
+            updateSoftwareVolume()
+            if isMuted && value > 0 { setMuted(false) }
+        }
     }
 
-    /// Moves one step up or down. Pass the headphones’ own number of steps to move by
-    /// exactly one of them, since they ignore anything smaller; otherwise steps are 1%.
-    func step(up: Bool, steps: Int?) {
+    /// Moves by 1%, or by one of the headphones’ own levels when smaller changes do nothing.
+    func step(up: Bool) {
         guard let percent else { return }
-        if let steps, steps > 0 {
-            // Bluetooth carries volume as 0–127, rounded up. The headphones round that down
-            // to a step, except that anything audible is at least the first one.
-            func level(_ percent: Int) -> Int {
-                percent == 0 ? 0 : max(1, (percent * 127 + 99) / 100 * steps / 127)
-            }
-            let target = max(0, level(percent) + (up ? 1 : -1))
-            set((0...100).first { level($0) >= target } ?? 100)
-        } else {
-            set(percent + (up ? 1 : -1))
+        guard let steps = coarseSteps else { return set(percent + (up ? 1 : -1)) }
+        let stops = Self.scale(steps: steps).stops
+        let current = stops.last { $0 <= percent } ?? 0
+        set((up ? stops.first { $0 > percent } : stops.last { $0 < current }) ?? current)
+    }
+
+    /// The headphones’ number of levels, unless the Mac is filling the gaps between them.
+    var coarseSteps: Int? { isFine && diagnostics.issue == nil && supportsFineSteps ? nil : headphoneSteps }
+    @Published private var supportsFineSteps = false
+
+    /// The level from 0 to `steps` at which headphones play a volume from 0 to 1.
+    private static func level(_ volume: Float, steps: Int) -> Int {
+        // Bluetooth carries volume as 0–127, rounded up. The headphones round that down
+        // to a step, except that anything audible is at least the first one.
+        let sent = Int((volume * 127 - 0.001).rounded(.up))
+        return sent <= 0 ? 0 : max(1, sent * steps / 127)
+    }
+
+    /// Rebuild the table only when the number of hardware levels changes.
+    private struct Scale {
+        let steps: Int
+        let stops: [Int]
+        let ranges: [ClosedRange<Int>?]
+    }
+
+    private static var cachedScale: Scale?
+
+    private static func scale(steps: Int) -> Scale {
+        if let cachedScale, cachedScale.steps == steps { return cachedScale }
+        var ranges = [ClosedRange<Int>?](repeating: nil, count: steps + 1)
+        var stops: [Int] = []
+        for percent in 0...100 {
+            let index = level(Float(percent) / 100, steps: steps)
+            if ranges[index] == nil { stops.append(percent) }
+            ranges[index] = (ranges[index]?.lowerBound ?? percent)...percent
         }
+        let result = Scale(steps: steps, stops: stops, ranges: ranges)
+        cachedScale = result
+        return result
+    }
+
+    /// How far to turn the sound down on the Mac, so that each percentage is louder than the last.
+    /// Takes the exact volume, because the volume keys also stop between whole percentages.
+    static func gain(volume: Float, steps: Int) -> Float {
+        // Silence uses the gain of 1%, so that raising the volume doesn’t start with a louder moment.
+        guard (1...255).contains(steps), volume.isFinite else { return 1 }
+        let volume = min(1, max(0.01, volume))
+        let level = level(volume, steps: steps)
+        guard let range = scale(steps: steps).ranges[level] else { return 1 }
+        // Nothing lies below the first level, so it can spread out. Higher levels are assumed to be
+        // at least 1.5 dB apart; assuming too much would make some steps go the wrong way.
+        let decibels = level == 1 ? 3 : 1.5 / Float(range.count)
+        return pow(10, -decibels * max(0, Float(range.upperBound) - volume * 100) / 20)
+    }
+
+    /// Headphones are recognized by address once their number of levels has been read, so the
+    /// volume doesn’t jump while their controls are still connecting or briefly unavailable.
+    private func readHeadphoneSteps() -> Int? {
+        if store.demo { return nil }
+        let key = "headphoneSteps"
+        var known = UserDefaults.standard.dictionary(forKey: key) as? [String: Int] ?? [:]
+        if store.isOutput(of: self), let steps = store.headphones?.volumeSteps, steps > 0,
+           known[outputAddress] != steps {
+            known[outputAddress] = steps
+            UserDefaults.standard.set(known, forKey: key)
+        }
+        return known[outputAddress].flatMap { (1...255).contains($0) ? $0 : nil }
+    }
+
+    private func updateSoftwareVolume() {
+        guard #available(macOS 14.4, *) else { return }
+        var gain: Float?
+        // Calls use a lower sample rate, and are better off without the added delay.
+        if isFine, sampleRate >= 44_100, percent != nil, let headphoneSteps,
+           let volume = scalar, !outputUID.isEmpty {
+            gain = Self.gain(volume: volume, steps: headphoneSteps)
+        }
+        if supportsFineSteps != (gain != nil) { supportsFineSteps = gain != nil }
+        guard gain != lastGain || device != lastOutput || sampleRate != lastRate else { return }
+        lastGain = gain
+        lastOutput = device
+        lastRate = sampleRate
+        if gain == nil && softwareVolume == nil { return }
+        let software = softwareVolume as? SoftwareVolume ?? SoftwareVolume { [weak self] status in
+            DispatchQueue.main.async { self?.diagnostics = status }
+        }
+        softwareVolume = software
+        software.set(gain, on: .init(id: device, uid: outputUID, sampleRate: sampleRate))
     }
 
     func toggleMute() { setMuted(!isMuted) }
@@ -64,22 +192,28 @@ final class VolumeControl: ObservableObject {
     }
 
     private func outputChanged() {
-        let properties = [Self.volume, Self.mute]
+        let properties = [Self.volume, Self.mute, Self.sampleRate, Self.bufferSize]
         if let listener {
             for var property in properties {
                 AudioObjectRemovePropertyListenerBlock(device, &property, .main, listener)
             }
         }
         device = read(Self.defaultOutput, from: Self.system, AudioObjectID(kAudioObjectUnknown)) ?? 0
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.reload() }
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] count, addresses in
+            let formatChanged = UnsafeBufferPointer(start: addresses, count: Int(count)).contains {
+                $0.mSelector == kAudioDevicePropertyNominalSampleRate || $0.mSelector == kAudioDevicePropertyBufferFrameSize
+            }
+            MainActor.assumeIsolated { self?.reload(formatChanged: formatChanged) }
         }
         for var property in properties { AudioObjectAddPropertyListenerBlock(device, &property, .main, listener) }
         self.listener = listener
 
-        outputAddress = readString(kAudioDevicePropertyDeviceUID).prefix { $0 != ":" }.lowercased()
+        lastRejectedVolume = nil
+        lastOutput = nil
+        outputUID = readString(kAudioDevicePropertyDeviceUID)
+        outputAddress = outputUID.prefix { $0 != ":" }.lowercased()
         outputName = readString(kAudioObjectPropertyName)
-        reload()
+        reload(formatChanged: true, headphonesChanged: true)
     }
 
     private func readString(_ selector: AudioObjectPropertySelector) -> String {
@@ -91,12 +225,31 @@ final class VolumeControl: ObservableObject {
         return status == noErr ? (value?.takeRetainedValue() as String?) ?? "" : ""
     }
 
-    private func reload() {
-        let level = isSettable(Self.volume) ? read(Self.volume, from: device, Float32(0)) : nil
-        let percent = level.map { Int(($0 * 100).rounded()) }
+    private func reload(formatChanged: Bool = false, headphonesChanged: Bool = false) {
+        if formatChanged {
+            sampleRate = read(Self.sampleRate, from: device, Float64(0)) ?? 0
+            deviceFrames = read(Self.bufferSize, from: device, UInt32(0)) ?? 0
+        }
+        if headphonesChanged {
+            let steps = readHeadphoneSteps()
+            if steps != headphoneSteps { headphoneSteps = steps }
+        }
+        scalar = isSettable(Self.volume) ? read(Self.volume, from: device, Float32(0)) : nil
+        let limit = Float(maximum) / 100
+        if let level = scalar, headphoneSteps != nil, level > limit {
+            // Some drivers round to a nearby hardware stop. Avoid a feedback loop.
+            if lastRejectedVolume != level {
+                lastRejectedVolume = level
+                if write(Self.volume, limit) { scalar = limit }
+            }
+        } else {
+            lastRejectedVolume = nil
+        }
+        let percent = scalar.map { Int(($0 * 100).rounded()) }
         if percent != self.percent { self.percent = percent }
         let muted = read(Self.mute, from: device, UInt32(0)) == 1
         if muted != isMuted { isMuted = muted }
+        updateSoftwareVolume()
     }
 
     private func isSettable(_ property: AudioObjectPropertyAddress) -> Bool {

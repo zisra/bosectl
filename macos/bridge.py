@@ -24,7 +24,7 @@ IDLE_SECONDS = 3
 QUICK_FIELDS = {"battery", "mode", "audio", "anr", "eq"}
 
 
-def read_device(device, *, fields=None, previous=None):
+def read_device(device, *, fields=None, previous=None, confirmed_mode=None):
     snapshot = dict(previous or {}, model=device.device_info["name"])
     unavailable = list(snapshot.get("unavailable", []))
     snapshot["unavailable"] = unavailable
@@ -83,7 +83,7 @@ def read_device(device, *, fields=None, previous=None):
                 {"id": idx, "name": name.capitalize(), "icon": name}
                 for idx, name in sorted(modes.items())
             ] + (snapshot.get("profiles") or [])
-        read("mode", "Active mode", device.mode_idx)
+        read("mode", "Active mode", device.mode_idx if confirmed_mode is None else lambda: confirmed_mode)
     if device.can_write("audio_settings"):
         def read_audio():
             settings = device.audio_settings()
@@ -140,14 +140,17 @@ def update_device(device, control, value):
     if control == "mode":
         # Some models acknowledge the switch before they make it.
         deadline = time.monotonic() + 1
-        while device.mode_idx() != value and time.monotonic() < deadline:
+        while True:
+            mode = device.mode_idx()
+            if mode == value or time.monotonic() >= deadline:
+                return mode
             time.sleep(0.1)
 
 
 def apply_and_read(device, control, value, previous):
-    warning = None
+    warning = confirmed_mode = None
     try:
-        update_device(device, control, value)
+        confirmed_mode = update_device(device, control, value)
     except pybmap.BmapConnectionError:
         raise
     except (pybmap.BmapError, ValueError) as error:
@@ -157,7 +160,10 @@ def apply_and_read(device, control, value, previous):
         fields.update(("audio", "eq"))
     elif control in {"noise", "anc", "wind", "spatial"}:
         fields = {"audio"}
-    snapshot = read_device(device, fields=fields if previous else None, previous=previous)
+    snapshot = read_device(device, fields=fields if previous else None,
+                           previous=previous, confirmed_mode=confirmed_mode)
+    if control == "mode" and warning is None and snapshot.get("mode") != value:
+        warning = "The headphones did not confirm the requested mode."
     if control == "eq" and warning is None:
         if [band["value"] for band in snapshot.get("eq") or []] != value:
             warning = "Couldn’t confirm every EQ value on the headphones."
@@ -202,6 +208,9 @@ class Session:
     def handle(self, request):
         if request.get("control") == "power":
             return self.power_off(request)
+        among = request.get("among")
+        if self.device and among is not None and (self.address or "").lower() not in among:
+            self.release()
         reused = self.device is not None
         try:
             if not reused:

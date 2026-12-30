@@ -296,6 +296,9 @@ final class HeadphoneStore: ObservableObject {
         }
     }
 
+    /// Whether the Mac’s sound is playing on these headphones.
+    func isOutput(of volume: VolumeControl) -> Bool { headphones != nil && address == volume.outputAddress }
+
     /// Reads everything, connecting to the headphones if needed.
     func refresh() {
         guard !demo else { return }

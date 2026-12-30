@@ -23,7 +23,7 @@ mkdir -p "$contents/MacOS" "$contents/Resources" build/swift-module-cache
 target="$(uname -m)-apple-macosx14.0"
 xcrun swiftc -parse-as-library -O -target "$target" \
     -module-cache-path "$repo/build/swift-module-cache" \
-    macos/Headphones.swift macos/Volume.swift macos/BoseControl.swift -o "$contents/MacOS/BoseControl"
+    macos/Headphones.swift macos/Volume.swift macos/SoftwareVolume.swift macos/BoseControl.swift -o "$contents/MacOS/BoseControl"
 
 cp macos/Info.plist "$contents/Info.plist"
 plutil -insert BoseControlPython -string "$python" "$contents/Info.plist"

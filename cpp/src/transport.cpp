@@ -92,9 +92,11 @@ std::vector<uint8_t> RfcommTransport::send_recv_inner(const std::vector<uint8_t>
     // Receive
     uint8_t buf[4096];
     ssize_t n = ::recv(fd_, buf, sizeof(buf), 0);
-    if (n <= 0) {
-        throw std::runtime_error(std::string("No response: ") + strerror(errno));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
+        throw timeout_error("Timed out waiting for a response");
     }
+    if (n == 0) throw std::runtime_error("Headphones closed the connection");
+    if (n < 0) throw std::runtime_error(std::string("No response: ") + strerror(errno));
     std::vector<uint8_t> data(buf, buf + n);
 
     if (drain) {

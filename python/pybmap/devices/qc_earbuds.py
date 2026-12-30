@@ -22,6 +22,7 @@ Auth notes:
 from . import parsers
 
 RFCOMM_CHANNEL = 8
+SUPPORTS_ANC_TOGGLE = False
 
 DEVICE_INFO = {
     "name": "Bose QC Earbuds",
@@ -96,9 +97,6 @@ FEATURES = {
     },
     "current_mode": {
         "addr": (31, 3),
-    },
-    "default_mode": {
-        "addr": (31, 4),
     },
     "mode_config": {
         "addr": (31, 6),

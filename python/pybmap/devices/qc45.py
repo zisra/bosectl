@@ -35,6 +35,7 @@ Capabilities confirmed on hardware:
 from . import parsers
 
 RFCOMM_CHANNEL = 8
+SUPPORTS_ANC_TOGGLE = False
 
 INIT_PACKET = (0, 1)
 
@@ -98,9 +99,6 @@ FEATURES = {
     },
     "current_mode": {
         "addr": (31, 3),
-    },
-    "default_mode": {
-        "addr": (31, 4),
     },
     "mode_config": {
         "addr": (31, 6),

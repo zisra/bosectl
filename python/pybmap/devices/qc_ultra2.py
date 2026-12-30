@@ -19,6 +19,7 @@ Auth notes:
 from . import parsers
 
 RFCOMM_CHANNEL = 2
+SUPPORTS_ANC_TOGGLE = True
 
 # ── Device Identity ──────────────────────────────────────────────────────────
 
@@ -111,9 +112,6 @@ FEATURES = {
     },
     "current_mode": {
         "addr": (31, 3),
-    },
-    "default_mode": {
-        "addr": (31, 4),
     },
     "mode_config": {
         "addr": (31, 6),

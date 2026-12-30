@@ -17,6 +17,8 @@ pub enum BmapError {
     Auth(String),
     /// Device returned an error response.
     Device { message: String, code: u8 },
+    /// The operation failed without a device-supplied error code.
+    UncodedDevice(String),
     /// No response from device.
     Timeout(String),
     /// No BMAP device found.
@@ -40,6 +42,7 @@ impl fmt::Display for BmapError {
             Self::Busy(msg) => write!(f, "{}", msg),
             Self::Auth(msg) => write!(f, "Authentication required: {}", msg),
             Self::Device { message, code } => write!(f, "Device error {}: {}", code, message),
+            Self::UncodedDevice(msg) => write!(f, "Device error: {}", msg),
             Self::Timeout(msg) => write!(f, "Timeout: {}", msg),
             Self::NotFound(msg) => write!(f, "Not found: {}", msg),
             Self::Unsupported(msg) => write!(f, "Unsupported: {}", msg),

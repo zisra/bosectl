@@ -36,6 +36,10 @@ jobs:
       - name: Python
         run: make python-test
 
+      - name: macOS app
+        if: runner.os == 'macOS'
+        run: make macos-test macos-app
+
       - name: Rust
         run: make rust-test
 

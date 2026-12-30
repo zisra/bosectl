@@ -96,6 +96,18 @@ class BridgeTests(unittest.TestCase):
         stale.close.assert_called_once()
         connect.assert_called_once()
 
+    def test_reused_channel_respects_new_device_filter(self):
+        session = Session()
+        session.address = "aa-bb-cc-dd-ee-ff"
+        session.device = old = Headphones()
+        old.close = mock.Mock()
+        old.set_anr = mock.Mock()
+        with mock.patch("bridge.pybmap.find_bmap_device", return_value=(None, None)):
+            with self.assertRaises(BmapNotFoundError):
+                session.handle({"among": ["11-22-33-44-55-66"], "control": "anr", "value": "low"})
+        old.set_anr.assert_not_called()
+        old.close.assert_called_once()
+
     def test_only_listed_devices_are_contacted(self):
         with mock.patch("bridge.pybmap.find_bmap_device", return_value=(None, None)) as find, \
                 mock.patch("bridge.pybmap.connect") as connect:
@@ -150,6 +162,16 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn("anr", read_device(device))
         with self.assertRaisesRegex(ValueError, "unavailable"):
             update_device(device, "anr", "low")
+
+    def test_mode_switch_reuses_confirmed_mode(self):
+        device = Headphones()
+        device.has_feature = lambda name: name == "current_mode"
+        device.set_mode = mock.Mock()
+        device.mode_idx = mock.Mock(return_value=2)
+        snapshot, warning = apply_and_read(device, "mode", 2, {"mode": 0})
+        self.assertIsNone(warning)
+        self.assertEqual(snapshot["mode"], 2)
+        device.mode_idx.assert_called_once()
 
     def test_mode_switch_waits_for_a_late_change(self):
         device = Headphones()

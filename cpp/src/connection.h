@@ -194,7 +194,7 @@ public:
     }
 
     void set_cnc(uint8_t level) {
-        if (level > 10) throw std::runtime_error("CNC level must be 0-10");
+        if (level > 10) throw std::invalid_argument("CNC level must be 0-10");
         if (config_.cnc_direct_setget) {
             setget(require(config_.cnc, "cnc"), {level, 1});
             return;
@@ -235,8 +235,12 @@ public:
 
     void set_eq(int8_t bass, int8_t mid, int8_t treble) {
         auto addr = require(config_.eq, "eq");
-        for (auto [band_id, val] : std::vector<std::pair<uint8_t,int8_t>>{{0,bass},{1,mid},{2,treble}}) {
-            setget(addr, {static_cast<uint8_t>(val), band_id});
+        const std::array<int8_t, 3> bands{bass, mid, treble};
+        for (auto value : bands) {
+            if (value < -10 || value > 10) throw std::invalid_argument("EQ value must be -10 to +10");
+        }
+        for (uint8_t band = 0; band < bands.size(); ++band) {
+            setget(addr, {static_cast<uint8_t>(bands[band]), band});
         }
     }
 
@@ -285,7 +289,7 @@ public:
         else if (level == "high") val = 1;
         else if (level == "medium") val = 2;
         else if (level == "low") val = 3;
-        else throw std::runtime_error("Sidetone: off, low, medium, high");
+        else throw std::invalid_argument("Sidetone: off, low, medium, high");
         setget(require(config_.sidetone, "sidetone"), {1, val});
     }
 
@@ -537,11 +541,11 @@ private:
 
     void update_current_mode_config(uint8_t cnc, uint8_t spatial, uint8_t wind, uint8_t anc) {
         if (anc != 255 && !config_.supports_anc_toggle) {
-            throw std::runtime_error("ANC on/off toggle not supported on this device");
+            throw unsupported_error("ANC on/off toggle not supported on this device");
         }
         auto mc = current_mode_config();
         if (!mc.editable) {
-            throw std::runtime_error("Current mode is not editable on this device: " + mc.name);
+            throw unsupported_error("Current mode is not editable on this device: " + mc.name);
         }
         if (cnc != 255) mc.cnc_level = cnc;
         if (spatial != 255) mc.spatial = spatial;

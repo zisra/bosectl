@@ -78,10 +78,8 @@ impl<T: Transport> BmapConnection<T> {
     /// truncated frame, a desynced socket or a device error surface the same
     /// way in all of them.
     fn check_reply(&self, data: &[u8], addr: Addr) -> BmapResult<BmapResponse> {
-        let resp = self.select_reply(data, addr)?.ok_or_else(|| BmapError::Device {
-            message: "Invalid or empty response".into(),
-            code: 0,
-        })?;
+        let resp = self.select_reply(data, addr)?
+            .ok_or_else(|| BmapError::UncodedDevice("Invalid or empty response".into()))?;
         self.check_error(&resp)?;
         Ok(resp)
     }
@@ -143,11 +141,8 @@ impl<T: Transport> BmapConnection<T> {
         let addr = self.addr(self.config.battery)?;
         let payload = self.get(addr)?;
         if let Some(component_id) = self.config.battery_aggregate_id {
-            let readings =
-                parse_battery_readings(&payload).map_err(|message| BmapError::Device {
-                    message: message.into(),
-                    code: 0,
-                })?;
+            let readings = parse_battery_readings(&payload)
+                .map_err(|message| BmapError::UncodedDevice(message.into()))?;
             let sources = self.config.battery_aggregate_sources;
             let aggregate = readings
                 .iter()
@@ -161,22 +156,16 @@ impl<T: Transport> BmapConnection<T> {
                         .map(|reading| reading.level)
                         .min()
                 })
-                .ok_or_else(|| BmapError::Device {
-                    message: format!(
-                        "Battery response missing aggregate component {}",
-                        component_id
-                    ),
-                    code: 0,
-                })?;
+                .ok_or_else(|| BmapError::UncodedDevice(format!(
+                    "Battery response missing aggregate component {component_id}"
+                )))?;
             Ok(BatteryStatus {
                 aggregate,
                 readings,
             })
         } else {
-            let aggregate = parse_battery(&payload).ok_or_else(|| BmapError::Device {
-                message: "Empty battery response".into(),
-                code: 0,
-            })?;
+            let aggregate = parse_battery(&payload)
+                .ok_or_else(|| BmapError::UncodedDevice("Empty battery response".into()))?;
             Ok(BatteryStatus {
                 aggregate,
                 readings: Vec::new(),
@@ -207,9 +196,8 @@ impl<T: Transport> BmapConnection<T> {
     pub fn mode_idx(&self) -> BmapResult<u8> {
         let addr = self.addr(self.config.current_mode)?;
         let payload = self.get(addr)?;
-        payload.first().copied().ok_or_else(|| BmapError::Device {
-            message: "Empty mode response".into(), code: 0,
-        })
+        payload.first().copied()
+            .ok_or_else(|| BmapError::UncodedDevice("Empty mode response".into()))
     }
 
     /// Current audio mode name.
@@ -301,9 +289,8 @@ impl<T: Transport> BmapConnection<T> {
     pub fn buttons(&self) -> BmapResult<ButtonMapping> {
         let addr = self.addr(self.config.buttons)?;
         let payload = self.get(addr)?;
-        parse_buttons(&payload).ok_or_else(|| BmapError::Device {
-            message: "Could not parse button config".into(), code: 0,
-        })
+        parse_buttons(&payload)
+            .ok_or_else(|| BmapError::UncodedDevice("Could not parse button config".into()))
     }
 
     /// Full device status.
@@ -404,7 +391,7 @@ impl<T: Transport> BmapConnection<T> {
         // Some firmware (QC Headphones "prince") acks START [31.3] with
         // PROCESSING and applies the switch asynchronously.
         if !matches!(resp.op, Operator::Result | Operator::Processing) {
-            return Err(BmapError::Device { message: "Mode switch failed".into(), code: 0 });
+            return Err(BmapError::UncodedDevice("Mode switch failed".into()));
         }
         Ok(())
     }
@@ -583,9 +570,8 @@ impl<T: Transport> BmapConnection<T> {
         let addr = self.addr(self.config.buttons)?;
         let payload = build_buttons(button_id, event, action);
         let resp = self.setget(addr, &payload)?;
-        parse_buttons(&resp.payload).ok_or_else(|| BmapError::Device {
-            message: "Could not parse button remap response".into(), code: 0,
-        })
+        parse_buttons(&resp.payload)
+            .ok_or_else(|| BmapError::UncodedDevice("Could not parse button remap response".into()))
     }
 
     /// Switch active audio to a paired BT device by MAC address.
@@ -670,9 +656,7 @@ impl<T: Transport> BmapConnection<T> {
                 _ => continue,
             }
         }
-        Err(BmapError::Device {
-            message: "No free profile slot available".into(), code: 0,
-        })
+        Err(BmapError::UncodedDevice("No free profile slot available".into()))
     }
 
     fn current_mode_config(&self) -> BmapResult<ModeConfig> {
@@ -680,9 +664,7 @@ impl<T: Transport> BmapConnection<T> {
         let modes = self.modes()?;
         modes.into_iter()
             .find(|m| m.mode_idx == idx)
-            .ok_or_else(|| BmapError::Device {
-                message: "Current mode config not available".into(), code: 0,
-            })
+            .ok_or_else(|| BmapError::UncodedDevice("Current mode config not available".into()))
     }
 
     fn update_current_mode_config(&self, cnc: Option<u8>, spatial: Option<u8>,
@@ -722,7 +704,7 @@ impl<T: Transport> BmapConnection<T> {
         )?;
         let responses = parse_all_responses(&data);
         if !responses.iter().any(|r| r.op == Operator::Status) {
-            return Err(BmapError::Device { message: "Mode config write failed".into(), code: 0 });
+            return Err(BmapError::UncodedDevice("Mode config write failed".into()));
         }
         Ok(())
     }
@@ -813,7 +795,7 @@ mod tests {
         let mut t = MockTransport::new();
         t.add(2, 2, 0x03, &[]);
         let dev = BmapConnection::new(t, devices::qc_ultra2());
-        assert!(matches!(dev.battery(), Err(BmapError::Device { message, .. })
+        assert!(matches!(dev.battery(), Err(BmapError::UncodedDevice(message))
             if message.contains("Empty battery response")));
     }
 
@@ -822,7 +804,7 @@ mod tests {
         let mut t = MockTransport::new();
         t.responses.insert((2, 2), vec![2, 2, 0x08, 0]);
         let dev = BmapConnection::new(t, devices::qc_ultra2());
-        assert!(matches!(dev.battery(), Err(BmapError::Device { message, .. })
+        assert!(matches!(dev.battery(), Err(BmapError::UncodedDevice(message))
             if message.contains("Invalid or empty response")));
     }
 
@@ -884,7 +866,7 @@ mod tests {
             0xff,0xff,0xff,0x04, 0x28,0xff,0xff,0x03,
         ]);
         let dev = BmapConnection::new(t, devices::qc_ultra2_earbuds());
-        assert!(matches!(dev.battery(), Err(BmapError::Device { message, .. })
+        assert!(matches!(dev.battery(), Err(BmapError::UncodedDevice(message))
             if message.contains("aggregate component 4")));
     }
 
@@ -928,7 +910,7 @@ mod tests {
         ]);
         t.add(31, 3, 0x03, &[0x01]);
         let dev = BmapConnection::new(t, devices::qc_ultra2_earbuds());
-        assert!(matches!(dev.status(), Err(BmapError::Device { message, .. })
+        assert!(matches!(dev.status(), Err(BmapError::UncodedDevice(message))
             if message.contains("aggregate component 4")));
     }
 
@@ -983,6 +965,14 @@ mod tests {
     #[test]
     fn test_multipoint() {
         assert!(mock_qc_ultra2().multipoint().unwrap());
+    }
+
+    #[test]
+    fn unknown_sidetone_keeps_the_mode_byte() {
+        let mut t = MockTransport::new();
+        t.add(1, 11, 0x03, &[1, 7, 15]);
+        let dev = BmapConnection::new(t, devices::qc_ultra2());
+        assert_eq!(dev.sidetone().unwrap(), "unknown(7)");
     }
 
     #[test]
@@ -1362,7 +1352,7 @@ mod tests {
         t.responses.insert((31, 3), vec![31, 3, 0x06, 4, 1]); // truncated
         t.responses.insert((1, 7), vec![]); // nothing
         let dev = BmapConnection::new(t, devices::qc_ultra2());
-        let empty = |r: BmapResult<()>| matches!(r, Err(BmapError::Device { message, .. })
+        let empty = |r: BmapResult<()>| matches!(r, Err(BmapError::UncodedDevice(message))
             if message == "Invalid or empty response");
         assert!(empty(dev.set_multipoint(true)));
         assert!(empty(dev.set_mode("aware", false)));

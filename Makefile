@@ -4,7 +4,7 @@
         python-setup python-test python-lint python-build python-publish \
         rust-test rust-build rust-publish rust-secret \
         cpp-test cpp-build \
-        integration conformance \
+        integration conformance catalog catalog-check \
         artifacts release macos-app macos-install macos-test
 
 help: ## Show this help
@@ -98,7 +98,13 @@ CONFORMANCE_ADAPTERS = \
 	--adapter rust=$(RUST_DIR)/target/debug/bmap-replay \
 	--adapter cpp=$(CPP_BUILD)/bmap_replay
 
-conformance: python-setup cpp-build ## Judge Python, Rust and C++ against the conformance cases
+catalog: ## Update the standalone Rust and C++ device tables
+	python3 -I conformance/catalog.py
+
+catalog-check:
+	python3 -I conformance/catalog.py --check
+
+conformance: catalog-check python-setup cpp-build ## Judge Python, Rust and C++ against the conformance cases
 	cd $(RUST_DIR) && cargo build --bin bmap-replay
 	python3 -I conformance/run.py --selftest $(CONFORMANCE_ADAPTERS)
 
@@ -113,8 +119,11 @@ lint: python-lint ## Lint all languages
 ARCH := $(shell uname -m)
 DIST = dist
 
-macos-test: python-setup ## Run tests for the macOS app's Bluetooth bridge
+macos-test: python-setup ## Test the macOS Bluetooth bridge and audio routing
 	cd macos && ../$(PYTHON) -B -m unittest test_bridge
+	mkdir -p build
+	xcrun swiftc -parse-as-library macos/Headphones.swift macos/Volume.swift macos/SoftwareVolume.swift macos/test_volume.swift -o build/test_volume
+	build/test_volume
 
 macos-app: ## Build the native macOS application
 	bash macos/build.sh

@@ -220,6 +220,7 @@ inline std::string parse_sidetone(const std::vector<uint8_t>& p) {
             case 1: return "high";
             case 2: return "medium";
             case 3: return "low";
+            default: return "unknown(" + std::to_string(p[1]) + ")";
         }
     }
     return "off";
