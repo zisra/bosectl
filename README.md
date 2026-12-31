@@ -182,9 +182,11 @@ multipoint, and other device preferences are in Settings (⌘,).
 QuietComfort Ultra Headphones (2nd Gen) have 31 volume levels and play 1% to
 6% equally loud. On macOS 14.4 or later, **Finer Volume Steps** in Settings
 fills those gaps by turning down the sound on the Mac. It needs permission to
-record system audio. Nothing is saved or sent. Processing adds some delay, so
-the app skips it at levels that need no adjustment, on other outputs and when
-a call switches the headphones to a lower sample rate.
+record system audio. Nothing is saved or sent. To avoid interruptions as you
+change volume, the app keeps the same audio stream at every level, including
+levels that need no adjustment. This adds some delay while finer steps are on.
+The app bypasses processing on other outputs and when a call switches the
+headphones to a lower sample rate.
 
 Bose Control stays out of the Dock while **Show in Menu Bar** is on. This
 also applies when you open Settings or the main window. Turning the menu bar

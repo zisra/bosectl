@@ -48,11 +48,13 @@ struct AudioDiagnostics: Equatable, Sendable {
 @available(macOS 14.4, *)
 final class SoftwareVolume: @unchecked Sendable {
     enum Route {
-        case direct, attenuate, shared, mixer
+        case direct, fine, shared, mixer
 
         static func select(gain: Float?, mixerActive: Bool, hasSource: Bool) -> Route {
-            guard let gain, gain < 1 else { return .direct }
-            guard mixerActive else { return .attenuate }
+            // nil disables fine steps. A gain of 1 is an ordinary stop on the
+            // same stream. Switching devices there breaks up continuous audio.
+            guard gain != nil else { return .direct }
+            guard mixerActive else { return .fine }
             // Either startup order uses the original source. Leave a standalone mix alone.
             return hasSource ? .shared : .mixer
         }
@@ -138,13 +140,10 @@ final class SoftwareVolume: @unchecked Sendable {
             guard let gain else { return }
             self.gain = gain
             if self.output == output {
-                // Wait until the next check to tear down a tap at unity. A moving
-                // slider crosses many such stops and a restart interrupts playback.
                 session?.render.progress.withLock { $0.target = gain }
                 if session != nil && isPermitted { status.gain = gain }
                 return
             }
-            guard gain < 1 else { return }
             self.output = output
             watchProcesses()
             let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -241,7 +240,6 @@ final class SoftwareVolume: @unchecked Sendable {
                 return
             }
             guard let session = self.session, session.excludedMixer != self.mixer else { return }
-            if self.gain >= 1 { return self.stop() }
             if self.mixer != nil && MixerCompatibility.systemGroupMuted { return self.useHeadphoneLevels() }
             self.updateTap(on: output)
         }
@@ -329,7 +327,7 @@ final class SoftwareVolume: @unchecked Sendable {
             destroySession()
             status = AudioDiagnostics(route: .mixer, issue: .mixer)
             return
-        case .attenuate, .shared: break
+        case .fine, .shared: break
         }
         guard let session, let progress else { return start(output) }
         if !isPermitted, progress.hasSound {
@@ -422,9 +420,14 @@ final class SoftwareVolume: @unchecked Sendable {
         }
         guard frames > ramp else { return }
         if channels == sourceChannels {
-            var gain = target
             let offset = ramp * channels
-            vDSP_vsmul(source + offset, 1, &gain, destination + offset, 1, vDSP_Length((frames - ramp) * channels))
+            let count = (frames - ramp) * channels
+            if target == 1 {
+                (destination + offset).update(from: source + offset, count: count)
+            } else {
+                var gain = target
+                vDSP_vsmul(source + offset, 1, &gain, destination + offset, 1, vDSP_Length(count))
+            }
         } else {
             for frame in ramp..<frames {
                 for channel in 0..<channels {

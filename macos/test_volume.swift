@@ -28,11 +28,18 @@ struct VolumeTests {
               "Missing mixer settings leave fine steps enabled.")
 
         let quiet = VolumeControl.gain(volume: 0.01, steps: 31)
-        let normal = VolumeControl.gain(volume: 0.0625, steps: 31)
-        check(Route.select(gain: normal, mixerActive: false, hasSource: true) == .direct,
-              "The 6.25% volume key stop needs no attenuation on QC Ultra 2.")
-        check(Route.select(gain: normal, mixerActive: true, hasSource: true) == .direct,
-              "A hardware stop also bypasses processing with Vorssaint open.")
+        let menu = (0...100).map { Float($0) / 100 }
+        let keys = (0...16).map { Float($0) / 16 }
+        let gains = (menu + keys).map { VolumeControl.gain(volume: $0, steps: 31) }
+        check(gains.allSatisfy { $0 > 0 && $0 <= 1 }, "Fine steps must never silence or amplify playback.")
+        check(gains.contains(1) && gains.contains { $0 < 1 }, "Sweep crosses full-gain and quieter levels.")
+        for mixer in [false, true] {
+            let expected: Route = mixer ? .shared : .fine
+            check(gains.allSatisfy { Route.select(gain: $0, mixerActive: mixer, hasSource: true) == expected },
+                  "Native and menu steps must use one playback route throughout the sweep.")
+        }
+        check(VolumeControl.gain(volume: 0.21999997, steps: 31) == 1,
+              "Bluetooth readback at 22% must match the slider's full-gain stop.")
         check(Route.select(gain: nil, mixerActive: true, hasSource: true) == .direct,
               "Turning the feature off always clears the mixer warning.")
         check(Route.select(gain: quiet, mixerActive: true, hasSource: false) == .mixer,
@@ -43,7 +50,7 @@ struct VolumeTests {
               "Always exclude our own playback when the mixer exits.")
         for order in [[true, false], [false, true]] {
             let routes = order.map { Route.select(gain: quiet, mixerActive: $0, hasSource: true) }
-            check(routes == (order[0] ? [.shared, .attenuate] : [.attenuate, .shared]),
+            check(routes == (order[0] ? [.shared, .fine] : [.fine, .shared]),
                   "Both startup orders process the source without capturing Vorssaint.")
         }
         check(VolumeControl.limited(92, maximum: 45, isHeadphone: true) == 45,
@@ -76,6 +83,13 @@ struct VolumeTests {
                                  from: 0.5, to: 1)
         check(samples[22] == 1 && samples[23] == 1 && samples[24] < 1,
               "A short mono buffer ramps within bounds and feeds both channels.")
+        let stereo = (0..<512).map { Float($0 - 256) / 256 }
+        SoftwareVolume.applyGain(stereo, to: &samples, frames: 256, sourceChannels: 2, channels: 2,
+                                 from: 0.5, to: 1)
+        check(samples[94...] == stereo[94...], "Both channels pass through unchanged after ramping to unity.")
+        SoftwareVolume.applyGain(stereo, to: &samples, frames: 256, sourceChannels: 2, channels: 2,
+                                 from: 1, to: 1)
+        check(samples == stereo, "Unity playback copies every sample exactly.")
         if failures > 0 { exit(1) }
         print("Volume tests passed.")
     }

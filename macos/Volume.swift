@@ -147,7 +147,9 @@ final class VolumeControl: ObservableObject {
         // Nothing lies below the first level, so it can spread out. Higher levels are assumed to be
         // at least 1.5 dB apart; assuming too much would make some steps go the wrong way.
         let decibels = level == 1 ? 3 : 1.5 / Float(range.count)
-        return pow(10, -decibels * max(0, Float(range.upperBound) - volume * 100) / 20)
+        // Core Audio can return a whole-percent stop a few float units below the request.
+        let remaining = Float(range.upperBound) - volume * 100
+        return remaining > 0.0001 ? pow(10, -decibels * remaining / 20) : 1
     }
 
     /// Headphones are recognized by address once their number of levels has been read, so the
